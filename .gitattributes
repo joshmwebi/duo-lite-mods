@@ -1,0 +1,3 @@
+# keep these byte-exact: the patch must apply as made, and the device file needs LF
+*.patch -text
+device/** -text

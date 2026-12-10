@@ -1,14 +1,16 @@
-﻿# Build the patched melonds-nano (ARMv8.0, Duo Lite) and hot-swap it on the device.
+# Build the patched melonds-nano (ARMv8.0, Duo Lite) and hot-swap it on the device.
 #   .\deploy.ps1            build, push, bind-mount, restart the running game (autosave -> auto-resume)
 #   .\deploy.ps1 -NoRestart build and push only (takes effect next launch)
-#   .\deploy.ps1 -Revert    unmount the patched binary (back to stock GammaOS)
+#   .\deploy.ps1 -Revert    remove the patched binary (back to stock GammaOS, also after reboots)
+# The device's boot hook (device/melonds-nano-patch.rc on /odm, see UPDATING.md) binds
+# $Live over GammaOS's binary at every boot, so nothing has to be redone after a reboot.
 param([switch]$NoRestart, [switch]$Revert)
 $ErrorActionPreference = 'Stop'
 $Root  = $PSScriptRoot
 $Nano  = Join-Path $Root 'melonds-nano'
 $Build = Join-Path $Nano '.build\build-armv80'
 $Bin   = '/system/bin/melonds-nano-armv80'
-$Tmp   = '/data/local/tmp/melonds-nano-armv80'
+$Live  = '/data/adb/melonds-nano/melonds-nano-armv80'
 
 function Restart-Game {
     $running = "$(adb shell 'pgrep -f \"[m]elonds-nano --session\"')".Trim()
@@ -25,8 +27,8 @@ function Restart-Game {
 }
 
 if ($Revert) {
-    adb shell "umount -l $Bin"
-    Write-Host 'Reverted to the stock binary.'
+    adb shell "umount -l $Bin 2>/dev/null; rm -f $Live"
+    Write-Host 'Reverted to the stock binary (the boot hook finds nothing to bind now).'
     Restart-Game
     return
 }
@@ -46,6 +48,6 @@ if ($LASTEXITCODE -ne 0) { throw 'sync failed' }
 & (Join-Path $Root '.toolchain\ninja.exe') -C $Build melonds-nano
 if ($LASTEXITCODE -ne 0) { throw 'build failed' }
 
-adb push (Join-Path $Build 'melonds-nano') "$Tmp.new" | Out-Host
-adb shell "chmod 0755 $Tmp.new; chcon u:object_r:system_file:s0 $Tmp.new; umount -l $Bin 2>/dev/null; mv -f $Tmp.new $Tmp; mount -o bind $Tmp $Bin; ls -laZ $Bin"
+adb push (Join-Path $Build 'melonds-nano') "$Live.new" | Out-Host
+adb shell "chmod 0755 $Live.new; chcon u:object_r:system_file:s0 $Live.new; umount -l $Bin 2>/dev/null; mv -f $Live.new $Live; mount -o bind $Live $Bin; ls -laZ $Bin"
 if (-not $NoRestart) { Restart-Game }

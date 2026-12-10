@@ -1,0 +1,6 @@
+# melonds-nano widescreen patch (melonds-pokemon-patch on Josh's PC).
+# After boot, run the patched build in /data/adb/melonds-nano in place of GammaOS's own.
+# No patched build there: nothing happens (stock). A GammaOS update reflashes /odm and
+# removes this file, so an old patched build never runs on a newer GammaOS.
+on property:sys.boot_completed=1
+    mount none /data/adb/melonds-nano/melonds-nano-armv80 /system/bin/melonds-nano-armv80 bind
