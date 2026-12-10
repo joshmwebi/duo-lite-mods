@@ -12,7 +12,7 @@ index 407a07b..e4c8edd 100644
              cfg.Clamp = 1;
  
 diff --git a/core/src/GPU3D_Vulkan.cpp b/core/src/GPU3D_Vulkan.cpp
-index a0017ba..dd07c85 100644
+index a0017ba..23094e9 100644
 --- a/core/src/GPU3D_Vulkan.cpp
 +++ b/core/src/GPU3D_Vulkan.cpp
 @@ -436,7 +436,7 @@ bool VKRenderer3D::EnsureWDepth(bool ahead)
@@ -125,7 +125,7 @@ index a0017ba..dd07c85 100644
      {
          x = vtx->FinalPosition[0] * ScaleFactor;
          y = vtx->FinalPosition[1] * ScaleFactor;
-@@ -2645,22 +2680,49 @@ void VKRenderer3D::SetupPolygon(VKRenderer3D::RendererPolygon* rp, Polygon* poly
+@@ -2645,22 +2680,80 @@ void VKRenderer3D::SetupPolygon(VKRenderer3D::RendererPolygon* rp, Polygon* poly
          x = vtx->FinalPosition[0];
          y = vtx->FinalPosition[1];
      }
@@ -161,18 +161,49 @@ index a0017ba..dd07c85 100644
 +    }
 +    cx /= (float)n;
 +    cy /= (float)n;
++    // Every edge moves out by coveragePx along its own normal (the polygons are convex): a
++    // vertex goes to where its two offset edges meet (a miter, limited at sharp corners). Pushing
++    // vertices away from the centre instead grows a long thin strip mostly along its length,
++    // which leaves the gap beside its long edges.
++    float nx[10], ny[10];   // the outward normal of edge j -> j+1 (0, 0: degenerate)
 +    for (u32 j = 0; j < n; j++)
 +    {
-+        const float dx = bx[j] - cx;
-+        const float dy = by[j] - cy;
++        const u32 k = (j + 1) % n;
++        const float ex = bx[k] - bx[j], ey = by[k] - by[j];
++        const float len = sqrtf(ex * ex + ey * ey);
++        nx[j] = ny[j] = 0.0f;
++        if (len < 1e-4f)
++            continue;
++        float ux = ey / len, uy = -ex / len;
++        const float mx = (bx[j] + bx[k]) * 0.5f - cx, my = (by[j] + by[k]) * 0.5f - cy;
++        if (ux * mx + uy * my < 0.0f)
++        {
++            ux = -ux;
++            uy = -uy;
++        }
++        nx[j] = ux;
++        ny[j] = uy;
++    }
++    for (u32 j = 0; j < n; j++)
++    {
 +        float x = bx[j];
 +        float y = by[j];
-+        const float len2 = dx * dx + dy * dy;
-+        if (len2 > 1e-6f)
++        // the edges into and out of the vertex (skipping degenerate ones)
++        u32 a = (j + n - 1) % n, b = j;
++        for (u32 t = 0; t < n && nx[a] == 0.0f && ny[a] == 0.0f; t++) a = (a + n - 1) % n;
++        for (u32 t = 0; t < n && nx[b] == 0.0f && ny[b] == 0.0f; t++) b = (b + 1) % n;
++        const float d = 1.0f + nx[a] * nx[b] + ny[a] * ny[b];
++        if (d > 1e-3f)
 +        {
-+            const float inv = 1.0f / sqrtf(len2);
-+            x += dx * inv * coveragePx;
-+            y += dy * inv * coveragePx;
++            float ox = (nx[a] + nx[b]) * coveragePx / d, oy = (ny[a] + ny[b]) * coveragePx / d;
++            const float ol = sqrtf(ox * ox + oy * oy), lim = 2.0f * coveragePx;
++            if (ol > lim)
++            {
++                ox *= lim / ol;
++                oy *= lim / ol;
++            }
++            x += ox;
++            y += oy;
 +        }
 +        outX[j] = (u32)std::clamp((int)lrintf(x), 0, ScreenW);
 +        outY[j] = (u32)std::clamp((int)lrintf(y), 0, ScreenH);
@@ -189,7 +220,20 @@ index a0017ba..dd07c85 100644
  }
  
  // the texel ranges of one texture axis that coordinates lo..hi (in texels,
-@@ -2888,7 +2950,7 @@ bool VKRenderer3D::ResolveTextures(const int captureinfo[16], bool cachedonly, P
+@@ -2748,8 +2841,12 @@ enum : u8
+     Shape_Fan,          // triangles around the first vertex
+     Shape_CentreFan,    // triangles around a centre vertex written first
+     Shape_Rings,        // the polygon, rings of vertices inside it and a centre (BuildRings())
++    Shape_FanDup,       // the polygon (a fan), then its seam fix copy (a fan): see SetSeamFix()
+ };
+ 
++// the seam fix copy's vertex flag (3DRenderVS: its depth goes back behind the polygons)
++constexpr u32 kSeamFillAttr = 1u << 21;
++
+ // Sets up one polygon into rp and writes its vertices at c.Vtx; returns the
+ // shape and, through nout, how many vertices of a line were written
+ static inline void PrefetchPolygon(const Polygon* poly);
+@@ -2888,7 +2985,7 @@ bool VKRenderer3D::ResolveTextures(const int captureinfo[16], bool cachedonly, P
  template<typename F> void VKRenderer3D::MarkGridPolygons(u32 n, F at)
  {
      GridAny = false;
@@ -198,7 +242,7 @@ index a0017ba..dd07c85 100644
          return;
  
      auto isFlat = [](const Polygon* poly)
-@@ -3337,7 +3399,12 @@ bool VKRenderer3D::BuildRings(const Polygon* poly, u32 vtxattr, const u8* outlin
+@@ -3337,7 +3434,12 @@ bool VKRenderer3D::BuildRings(const Polygon* poly, u32 vtxattr, const u8* outlin
      {
          const Vertex* vtx = poly->Vertices[j];
          // the positions SetupVertex() gives the vertices
@@ -212,44 +256,96 @@ index a0017ba..dd07c85 100644
          {
              vx[j] = vtx->FinalPosition[0] * ScaleFactor;
              vy[j] = vtx->FinalPosition[1] * ScaleFactor;
-@@ -3638,6 +3705,14 @@ u8 VKRenderer3D::BuildPolygon(Polygon* poly, RendererPolygon* rp, BuildCursor& c
+@@ -3638,6 +3740,35 @@ u8 VKRenderer3D::BuildPolygon(Polygon* poly, RendererPolygon* rp, BuildCursor& c
          VtxDSGrid = (GridPolys[pi >> 6] >> (pi & 63)) & 1;
      }
  
 +    // the seam fix (SetSeamFix()): opaque polygons with a repeating texture, not the ones on
-+    // the DS grid (2D layout pieces, which meet exactly)
++    // the DS grid (2D layout pieces, which meet exactly). The polygon is drawn as it is, then
++    // a copy grown by the fix with its depth pushed back (kSeamFillAttr): every surface there
++    // is in front of the copy, so it only shows in the gaps between meshes, where nothing was
++    // drawn. (Grown in place instead, a polygon's rim fights its neighbours for the depth
++    // test where they meet at an angle: dashes along a roof's ridge.) Out of the spare room
++    // the buffers have (BuildCursor), plain when there is none left.
 +    u32 covX[10] {}, covY[10] {};
++    const u32 nv = poly->NumVertices;
 +    const bool useCov = SeamFixPx > 0.0f && poly->Type != 1 && !VtxDSGrid && !poly->IsShadowMask && !poly->IsShadow &&
-+                        !poly->Translucent && alpha == 31 && (poly->TexParam & (3u << 16)) && ((poly->TexParam >> 26) & 7);
++                        !poly->Translucent && alpha == 31 && (poly->TexParam & (3u << 16)) && ((poly->TexParam >> 26) & 7) &&
++                        nv >= 3 && c.SpareVtx >= (s32)nv && c.SpareIdx >= 3 * (s32)(nv - 2) &&
++                        (nv == 3 || !BetterPolygons);
 +    if (useCov)
++    {
 +        ComputeCoverageVertices(poly, SeamFixPx * (float)ScaleFactor, covX, covY);
++        c.SpareVtx -= (s32)nv;
++        c.SpareIdx -= 3 * (s32)(nv - 2);
++    }
++    // the copy: no outline flags (the gap it fills is no polygon edge)
++    auto seamCopy = [&](u32* vp) {
++        for (u32 j = 0; j < nv; j++)
++            vp = SetupVertexXY(poly, j, poly->Vertices[j], covX[j], covY[j], vtxattr | kSeamFillAttr, curtexlayer, alpha24,
++                               texsize, vp);
++        c.NumVtx += nv;
++        nout = 2 * nv;
++        return vp;
++    };
 +
      // assemble vertices
      if (poly->Type == 1) // line
      {
-@@ -3670,7 +3745,9 @@ u8 VKRenderer3D::BuildPolygon(Polygon* poly, RendererPolygon* rp, BuildCursor& c
-         shape = Shape_Triangle;
- 
+@@ -3672,6 +3803,11 @@ u8 VKRenderer3D::BuildPolygon(Polygon* poly, RendererPolygon* rp, BuildCursor& c
          for (int j = 0; j < 3; j++)
--            vptr = SetupVertex(poly, j, poly->Vertices[j], vtxattr | outline[j], curtexlayer, alpha24, texsize, vptr);
-+            vptr = useCov
-+                ? SetupVertexXY(poly, j, poly->Vertices[j], covX[j], covY[j], vtxattr | outline[j], curtexlayer, alpha24, texsize, vptr)
-+                : SetupVertex(poly, j, poly->Vertices[j], vtxattr | outline[j], curtexlayer, alpha24, texsize, vptr);
+             vptr = SetupVertex(poly, j, poly->Vertices[j], vtxattr | outline[j], curtexlayer, alpha24, texsize, vptr);
          c.NumVtx += 3;
++        if (useCov)
++        {
++            shape = Shape_FanDup;
++            vptr = seamCopy(vptr);
++        }
      }
      else if (!BetterPolygons) // quad, pentagon, etc: regular triangle-splitting
-@@ -3698,7 +3775,9 @@ u8 VKRenderer3D::BuildPolygon(Polygon* poly, RendererPolygon* rp, BuildCursor& c
-         else
-         {
+     {
+@@ -3700,6 +3836,11 @@ u8 VKRenderer3D::BuildPolygon(Polygon* poly, RendererPolygon* rp, BuildCursor& c
              for (u32 j = 0; j < poly->NumVertices; j++)
--                vptr = SetupVertex(poly, j, poly->Vertices[j], vtxattr | outline[j], curtexlayer, alpha24, texsize, vptr);
-+                vptr = useCov
-+                    ? SetupVertexXY(poly, j, poly->Vertices[j], covX[j], covY[j], vtxattr | outline[j], curtexlayer, alpha24, texsize, vptr)
-+                    : SetupVertex(poly, j, poly->Vertices[j], vtxattr | outline[j], curtexlayer, alpha24, texsize, vptr);
+                 vptr = SetupVertex(poly, j, poly->Vertices[j], vtxattr | outline[j], curtexlayer, alpha24, texsize, vptr);
              c.NumVtx += poly->NumVertices;
++            if (useCov)
++            {
++                shape = Shape_FanDup;
++                vptr = seamCopy(vptr);
++            }
          }
      }
-@@ -4404,7 +4483,7 @@ void VKRenderer3D::BeginMainPass(bool clear, const VkClearValue* values)
+     else
+@@ -3830,6 +3971,19 @@ void VKRenderer3D::BuildIndices(RendererPolygon* rp, u8 shape, u32 first, u32 no
+             IndexBuffer[iidx++] = first + j;
+         }
+         break;
++    case Shape_FanDup:
++        // the polygon, then its seam fix copy (vertex j at first + numvertices + j)
++        for (u32 k = 0; k < 2; k++)
++        {
++            const u32 f = first + k * numvertices;
++            for (u32 j = 2; j < numvertices; j++)
++            {
++                IndexBuffer[iidx++] = f;
++                IndexBuffer[iidx++] = f + j - 1;
++                IndexBuffer[iidx++] = f + j;
++            }
++        }
++        break;
+     case Shape_CentreFan:
+         // vertex j of the polygon is first + 1 + j
+         for (u32 j = 1; j < numvertices; j++)
+@@ -4117,7 +4271,7 @@ bool VKRenderer3D::BuildPolygonsInBank(Polygon* bank)
+         if (firsttrans < 0 && rp->Translucent)
+             firsttrans = npolys;
+         const u32 n = BuiltCount[i];
+-        const u32 count = (shape == Shape_Line || shape == Shape_Rings) ? BuiltOut[i] :
++        const u32 count = (shape == Shape_Line || shape == Shape_Rings || shape == Shape_FanDup) ? BuiltOut[i] :
+                           (shape == Shape_CentreFan) ? n + 1 : n;
+         memcpy(&VertexBuffer[sortedpos * 7], &BankVertices[BuiltFirst[i] * 7], count * 7 * 4);
+         if (shape != Shape_Line)
+@@ -4404,7 +4558,7 @@ void VKRenderer3D::BeginMainPass(bool clear, const VkClearValue* values)
  void VKRenderer3D::SetFogTiles()
  {
      memset(ShaderConfig.uFogTiles, 0, sizeof(ShaderConfig.uFogTiles));
@@ -258,7 +354,7 @@ index a0017ba..dd07c85 100644
                 !(GPU3D.RenderClearAttr1 & (1<<15)) && !NoFogMask;
      if (!FogTiles)
          return;
-@@ -5777,11 +5856,11 @@ void VKRenderer3D::RenderSceneChunk(int y, int h)
+@@ -5777,11 +5931,11 @@ void VKRenderer3D::RenderSceneChunk(int y, int h)
          OutlineScene = 1;
          const VtxBox& b = PolyBox[i];
          const int x0 = std::max((int)b.X0 / ds - 1, 0), y0 = std::max((int)b.Y0 / ds - 1, 0);
@@ -272,7 +368,7 @@ index a0017ba..dd07c85 100644
          {
              NumOutlineRects = -1;
              continue;
-@@ -6022,7 +6101,7 @@ void VKRenderer3D::RenderFogEdge()
+@@ -6022,7 +6176,7 @@ void VKRenderer3D::RenderFogEdge()
          };
          u32 dynoffset = (u32)ShaderConfigOffset;
  
@@ -281,7 +377,7 @@ index a0017ba..dd07c85 100644
          // With antialiasing a marked pixel over a polygon is mixed with the
          // colour behind it: the block pass keeps each DS pixel's colour
          // beside its ID (EdgeBlockMixTex, see EdgeMix)
-@@ -12254,7 +12333,7 @@ void VKRenderer3D::TrimPolygons()
+@@ -12254,7 +12408,7 @@ void VKRenderer3D::TrimPolygons()
  {
      TrimAny = false;
      TrimScene++;
@@ -290,7 +386,7 @@ index a0017ba..dd07c85 100644
          return;
      memset(TrimMark, 0, NumFinalPolys);
      timespec ts0 {};
-@@ -12508,6 +12587,7 @@ void VKRenderer3D::RecordScene()
+@@ -12508,6 +12662,7 @@ void VKRenderer3D::RecordScene()
          pc.uClearBitmapOffset[0] = bitmapoffset[0];
          pc.uClearBitmapOffset[1] = bitmapoffset[1];
          pc.uOpaquePolyID = polyid;
@@ -298,7 +394,7 @@ index a0017ba..dd07c85 100644
          cmd.PushConstants(ClearBitmapLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                             0, sizeof(pc), &pc);
  
-@@ -12706,7 +12786,7 @@ int VKRenderer3D::CompareKept(const KeptFrame& k)
+@@ -12706,7 +12861,7 @@ int VKRenderer3D::CompareKept(const KeptFrame& k)
      // textures written since the kept frame: by layer below (see NoReuseTex)
      const bool texmoved = TexLoader.ChangeCount() != k.TexChanges;
      CompareTexMoved = texmoved;
@@ -307,7 +403,7 @@ index a0017ba..dd07c85 100644
      {
          ReuseCount.Textures++;
          return -1;
-@@ -12756,7 +12836,7 @@ int VKRenderer3D::CompareKept(const KeptFrame& k)
+@@ -12756,7 +12911,7 @@ int VKRenderer3D::CompareKept(const KeptFrame& k)
              continue;
          }
          // (many changed polygons: a moving view, drawn whole)
@@ -316,7 +412,7 @@ index a0017ba..dd07c85 100644
          {
              ReuseCount.Geometry++;
              return -1;
-@@ -13195,7 +13275,7 @@ bool VKRenderer3D::PlanCompare(bool spec, bool clearbitmap)
+@@ -13195,7 +13350,7 @@ bool VKRenderer3D::PlanCompare(bool spec, bool clearbitmap)
      // serve)
      const int limit = 64 * 48 * 3 / 4;
      const auto usable = [limit](int t) { return t >= 0 && t <= limit; };
@@ -325,7 +421,7 @@ index a0017ba..dd07c85 100644
      {
          u32 pauseleft = 0;
          if (MovedPause)
-@@ -13315,7 +13395,7 @@ int VKRenderer3D::PlanDecide(bool clearbitmap)
+@@ -13315,7 +13470,7 @@ int VKRenderer3D::PlanDecide(bool clearbitmap)
      CrossRowsValid = t0 > 0;
      const auto crossRows = [this]()
      {
@@ -390,10 +486,10 @@ index f84e175..e84aa30 100644
      int ScreenW {}, ScreenH {};
  
 diff --git a/core/src/GPU_Vulkan.cpp b/core/src/GPU_Vulkan.cpp
-index 219531f..2d165b4 100644
+index 219531f..d87735e 100644
 --- a/core/src/GPU_Vulkan.cpp
 +++ b/core/src/GPU_Vulkan.cpp
-@@ -998,6 +998,348 @@ void VKRenderer::SetSceneScale(int scale)
+@@ -998,6 +998,369 @@ void VKRenderer::SetSceneScale(int scale)
      static_cast<VKRenderer3D*>(Rend3D.get())->SetHeldScale(scale);
  }
  
@@ -513,7 +609,7 @@ index 219531f..2d165b4 100644
 +// bit 31 that row is redirected.
 +void VKRenderer::BuildWingRows(Wing3DState& st, VKRenderer2D* rendA)
 +{
-+    constexpr int kEdgeBand = 5, kEdgeSteady = 8, kBoxRun = 3;
++    constexpr int kEdgeBand = 5, kEdgeSteady = 8, kBoxRun = 3, kSureKeep = 300;
 +    constexpr int kBoxCorner[2] = {2, 1};
 +    const u32 disp = rendA->DispCnt;
 +    const int bg0Prio = rendA->BGCnt[0] & 3;
@@ -582,8 +678,13 @@ index 219531f..2d165b4 100644
 +        return ((px & 1) ? (b >> 4) : (b & 0xF)) != 0;
 +    };
 +
-+    // the text box's rows: a text BG over BG3 drawn at the screen's edge column
-+    bool over[2][192] {};
++    // Text BGs over BG3 drawn at the screen's edge column, kept apart per BG: the text box
++    // is one of them, and a move's effect layer (BG2 in Platinum, over the whole screen for
++    // a moment) must not merge with it. overPrio: the front-most such BG's priority there
++    // (4: none), which hides an edge sprite only when it is in front of it.
++    bool overBg[3][2][192] {};
++    u8 overPrio[2][192];
++    memset(overPrio, 4, sizeof(overPrio));
 +    const int mode = disp & 7;
 +    for (int bg = 1; bg <= 2; bg++)
 +    {
@@ -595,10 +696,12 @@ index 219531f..2d165b4 100644
 +        if (prio > bg3Prio)
 +            continue;
 +        for (int y = 0; y < 192; y++)
-+        {
-+            over[0][y] |= bgOpaque(bg, 0, y);
-+            over[1][y] |= bgOpaque(bg, 255, y);
-+        }
++            for (int side = 0; side < 2; side++)
++                if (bgOpaque(bg, side ? 255 : 0, y))
++                {
++                    overBg[bg][side][y] = true;
++                    overPrio[side][y] = std::min<u8>(overPrio[side][y], (u8)prio);
++                }
 +    }
 +
 +    // the sprites flush with the screen's sides: each row's edge colour (the first sprite in
@@ -607,6 +710,7 @@ index 219531f..2d165b4 100644
 +        {{8, 8}, {16, 16}, {32, 32}, {64, 64}}, {{16, 8}, {32, 8}, {32, 16}, {64, 32}}, {{8, 16}, {8, 32}, {16, 32}, {32, 64}},
 +    };
 +    u32 edge[2][192] {};
++    u8 edgePrio[2][192] {};
 +    bool band[2][192] {};
 +    if (disp & (1 << 12))
 +    {
@@ -642,6 +746,7 @@ index 219531f..2d165b4 100644
 +                    if (!c)
 +                        continue;
 +                    edge[side][r] = c;
++                    edgePrio[side][r] = (u8)prio;
 +                    bool same = true;
 +                    for (int k = 1; k < kEdgeBand && same; k++)
 +                        same = objPixel(a0, a1, a2, w, h, ex + dir * k, r - y) == c;
@@ -676,8 +781,20 @@ index 219531f..2d165b4 100644
 +        bool covered[192], sure[192];
 +        for (int y = 0; y < 192; y++)
 +        {
-+            covered[y] = edge[side][y] && !over[side][y];
-+            sure[y] = covered[y] && band[side][y] && WingEdgeSteady[side][y] >= kEdgeSteady;
++            // (a BG hides a sprite only from in front of it: on the DS a sprite wins a tie)
++            covered[y] = edge[side][y] && !(overPrio[side][y] < edgePrio[side][y]);
++            const u16 c = (u16)(edge[side][y] & 0xFFFF);
++            const bool steady = WingEdgeSteady[side][y] >= kEdgeSteady;
++            // back in place within kSureKeep frames of holding there: no new wait
++            const bool back = c && c == WingSureColour[side][y] && WingSureAge[side][y] < kSureKeep;
++            sure[y] = covered[y] && band[side][y] && (steady || back);
++            if (sure[y])
++            {
++                WingSureColour[side][y] = c;
++                WingSureAge[side][y] = 0;
++            }
++            else if (WingSureAge[side][y] < 0xFFFF)
++                WingSureAge[side][y]++;
 +        }
 +        u32 carry[192] {};
 +        for (int y = 0; y < 192; y++)
@@ -719,30 +836,30 @@ index 219531f..2d165b4 100644
 +    }
 +
 +    // the text box's rows: BG3 mirrored about the row above the box. Only a box in the
-+    // screen's lower half (a move's effect layer over the whole screen is no box)
-+    for (int side = 0; side < 2; side++)
-+    {
-+        for (int y = 0; y < 192;)
-+        {
-+            if (!over[side][y]) { y++; continue; }
-+            const int top = y;
-+            while (y < 192 && over[side][y]) y++;
-+            if (top < 96)
-+                continue;
-+            for (int r = top; r < y; r++)
++    // screen's lower half, per BG (a move's effect layer over the whole screen is no box)
++    for (int bg = 1; bg <= 2; bg++)
++        for (int side = 0; side < 2; side++)
++            for (int y = 0; y < 192;)
 +            {
-+                const int src = std::max(2 * top - 1 - r, 0);
-+                st.Rows[r][side * 2 + 1] |= 0x80000000u | ((u32)src << 16);
++                if (!overBg[bg][side][y]) { y++; continue; }
++                const int top = y;
++                while (y < 192 && overBg[bg][side][y]) y++;
++                if (top < 96)
++                    continue;
++                for (int r = top; r < y; r++)
++                    if (!(st.Rows[r][side * 2 + 1] & 0x80000000u))
++                    {
++                        const int src = std::max(2 * top - 1 - r, 0);
++                        st.Rows[r][side * 2 + 1] |= 0x80000000u | ((u32)src << 16);
++                    }
 +            }
-+        }
-+    }
 +    st.HasRows = true;
 +}
 +
  u64 VKRenderer::CutDowns() const
  {
      return static_cast<const VKRenderer3D*>(Rend3D.get())->CutDowns();
-@@ -3145,7 +3487,7 @@ void VKRenderer::ComposeFused(int l0, int l1, bool last)
+@@ -3145,7 +3508,7 @@ void VKRenderer::ComposeFused(int l0, int l1, bool last)
          // (a 3D layer drawn at the lower scale: nearest, or linear with
          // MELONDS_VK_DYNRES_FILTER=1)
          VkSampler smp3d = border3d ? border : repeat;
@@ -751,7 +868,7 @@ index 219531f..2d165b4 100644
              smp3d = border3d ? GetSampler(VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER, false, true)
                               : GetSampler(VK_SAMPLER_ADDRESS_MODE_REPEAT, VK_SAMPLER_ADDRESS_MODE_REPEAT, false, true);
          const VkSampler samplers[12] = {edge, edge, smp3d, border, repeat, repeat, edge, edge, repeat, edge, edge, repeat};
-@@ -3944,6 +4286,11 @@ void VKRenderer::DoCapture(int ystart, int yend, bool last, CapturePart part)
+@@ -3944,6 +4307,11 @@ void VKRenderer::DoCapture(int ystart, int yend, bool last, CapturePart part)
      CaptureConfig.uInvCaptureSize[1] = 1.f / (float)dstheight;
  
      CaptureConfig.uSrcALayer = srcA;
@@ -764,7 +881,7 @@ index 219531f..2d165b4 100644
      if (srcB == 0)
          CaptureConfig.uSrcBOffset = 64 * srcBoffset;
 diff --git a/core/src/GPU_Vulkan.h b/core/src/GPU_Vulkan.h
-index d660372..f89d4a4 100644
+index d660372..b4262ec 100644
 --- a/core/src/GPU_Vulkan.h
 +++ b/core/src/GPU_Vulkan.h
 @@ -128,6 +128,39 @@ public:
@@ -818,13 +935,17 @@ index d660372..f89d4a4 100644
      } CaptureConfig {};
  
      // images
-@@ -874,6 +909,10 @@ private:
+@@ -874,6 +909,14 @@ private:
  
      u32 DispCntA {}, DispCntB {};
      u16 MasterBrightnessA {}, MasterBrightnessB {};
 +    // the battle margins: each side's edge colour per row last frame and the frames it has held
 +    u16 WingEdgeSeen[2][192] {};
 +    u8 WingEdgeSteady[2][192] {};
++    // a row's last edge colour that held (a box), and frames since: a box the game hides for
++    // a move's animation is carried again at once when it comes back in place
++    u16 WingSureColour[2][192] {};
++    u16 WingSureAge[2][192] {};
 +    void BuildWingRows(Wing3DState& st, VKRenderer2D* rendA);
      u32 CaptureCnt {};
  
@@ -866,6 +987,62 @@ index f033fcc..234c3b8 100644
 +    fTexcoord = vec2((vPosition.x * sx + 1.0) * 0.5, (vPosition.y + 1.0) * 0.375);
      gl_Position = vec4(vPosition, 0.0, 1.0);
  }
+diff --git a/core/src/Vulkan_shaders/3DRenderVS.glsl b/core/src/Vulkan_shaders/3DRenderVS.glsl
+index ffec57b..10195c9 100644
+--- a/core/src/Vulkan_shaders/3DRenderVS.glsl
++++ b/core/src/Vulkan_shaders/3DRenderVS.glsl
+@@ -45,6 +45,12 @@ void main()
+     int attr = vPolygonAttr.x;
+     int zshift = (attr >> 16) & 0x1F;
+ 
++    // the seam fix copy (kSeamFillAttr, GPU3D_Vulkan.cpp): pushed behind the surfaces around
++    // it, so it only fills the gaps where nothing was drawn (kept short of the far plane)
++    uint zv = vPosition.z << zshift;
++    if ((attr & (1 << 21)) != 0)
++        zv = min(zv + (zv >> 6) + 0x100u, 0xFFFFFEu);
++
+ #ifdef DepthMargin
+     // Draws of polygons with the DS's "equal" depth test (attribute bit 14)
+     // that write no depth (DrawPolygons(), pipeline key bit 22). The DS passes
+@@ -62,7 +68,7 @@ void main()
+ #else
+     const uint margin = 0x200u;
+ #endif
+-    const uint zfull = vPosition.z << zshift;
++    const uint zfull = zv;
+     // (0 only when the margin is taken off a depth of the margin or less)
+     const uint zmoved = ((attr & (1 << 14)) == 0) ? zfull : (zfull > margin ? zfull - margin : 0u);
+ #endif
+@@ -73,7 +79,7 @@ void main()
+ #ifdef DepthMargin
+     fZ = float(zmoved) / 16777216.0;
+ #else
+-    fZ = float(vPosition.z << zshift) / 16777216.0;
++    fZ = float(zv) / 16777216.0;
+ #endif
+     fpos.z = 0;
+ #elif defined(WRev)
+@@ -88,17 +94,17 @@ void main()
+ #ifdef DepthMargin
+     fpos.z = 1.0 / float(max(zmoved, 1u));
+ #else
+-    fpos.z = 1.0 / float(max(vPosition.z << zshift, 1u));
++    fpos.z = 1.0 / float(max(zv, 1u));
+ #endif
+     // the depth GL wrote, for the fog variant that keeps it in the
+     // attribute buffer (WAttr in 3DRenderFS)
+-    fZ = float(vPosition.z << zshift) / 16777216.0;
++    fZ = float(zv) / 16777216.0;
+ #else
+     // window depth, same value GL got from (z / 8388608) - 1 in [-1,1]
+ #ifdef DepthMargin
+     fpos.z = float(zmoved) / 16777216.0;
+ #else
+-    fpos.z = float(vPosition.z << zshift) / 16777216.0;
++    fpos.z = float(zv) / 16777216.0;
+ #endif
+ #endif
+     fpos.w = float(vPosition.w) / 65536.0f;
 diff --git a/core/src/Vulkan_shaders/CaptureFS.glsl b/core/src/Vulkan_shaders/CaptureFS.glsl
 index 57cad7f..3a15398 100644
 --- a/core/src/Vulkan_shaders/CaptureFS.glsl
