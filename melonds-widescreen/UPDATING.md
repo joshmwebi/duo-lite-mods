@@ -12,7 +12,7 @@ The installer reflashes `/odm`, which removes the hook, so the device runs Gamma
 
 ## Repatching (ask an agent: "GammaOS updated, repatch melonds-nano per UPDATING.md")
 
-Our changes live in [`melonds-nano-widescreen.patch`](melonds-nano-widescreen.patch). It is made against the **stock GammaOS 1.5.0** melonds-nano. That base source zip is kept in `stock-backup/GammaOS-1.5.0-sources-43615c280cd4b293.zip`, because a new GammaOS package replaces `C:\GammaOS`.
+Our changes live in [`melonds-nano-widescreen.patch`](melonds-nano-widescreen.patch). It is made against the **stock GammaOS 1.5.0** melonds-nano. That base source zip is kept in the repo root's `stock-backup/GammaOS-1.5.0-sources-43615c280cd4b293.zip`, because a new GammaOS package replaces `C:\GammaOS`.
 
 ### 1. Three-way merge
 
@@ -28,7 +28,7 @@ In a temporary git repo:
 
 ### 2. Build
 
-1. Replace `melonds-nano/` with the merged tree.
+1. Replace the repo root's `melonds-nano/` with the merged tree.
 2. Assemble `.build/src` the way `tools/source-tree.sh stage` does: copy `upstream/melonDS`, apply `patches/*.patch` with `patch -p1`, then overlay `core/`. There is no rsync on Windows.
 3. Configure `.build/build-armv80`. Settings that differ from the defaults:
    - Generator `Ninja`, `CMAKE_MAKE_PROGRAM=.toolchain/ninja.exe`, CMake from `.toolchain/cmake-3.31.6-windows-x86_64`

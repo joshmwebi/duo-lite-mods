@@ -6,7 +6,8 @@
 # $Live over GammaOS's binary at every boot, so nothing has to be redone after a reboot.
 param([switch]$NoRestart, [switch]$Revert)
 $ErrorActionPreference = 'Stop'
-$Root  = $PSScriptRoot
+# (the local melonds-nano/ tree and .toolchain/ live at the repo root, one up)
+$Root  = Split-Path $PSScriptRoot -Parent
 $Nano  = Join-Path $Root 'melonds-nano'
 $Build = Join-Path $Nano '.build\build-armv80'
 $Bin   = '/system/bin/melonds-nano-armv80'
