@@ -486,10 +486,10 @@ index f84e175..e84aa30 100644
      int ScreenW {}, ScreenH {};
  
 diff --git a/core/src/GPU_Vulkan.cpp b/core/src/GPU_Vulkan.cpp
-index 219531f..d87735e 100644
+index 219531f..92e74fe 100644
 --- a/core/src/GPU_Vulkan.cpp
 +++ b/core/src/GPU_Vulkan.cpp
-@@ -998,6 +998,369 @@ void VKRenderer::SetSceneScale(int scale)
+@@ -998,6 +998,518 @@ void VKRenderer::SetSceneScale(int scale)
      static_cast<VKRenderer3D*>(Rend3D.get())->SetHeldScale(scale);
  }
  
@@ -513,8 +513,6 @@ index 219531f..d87735e 100644
 +    Wing3DState st;
 +    const int vw = GetViewWidth3D();
 +    st.ViewWidth = vw;
-+    if (vw <= 256)
-+        return st;
 +    // Check mid-screen line (96) for engine A on top screen (screen 0), graphics display mode
 +    constexpr int line = 96;
 +    if (FinalPassConfig.uScreenSwap[line] == 0)
@@ -585,8 +583,159 @@ index 219531f..d87735e 100644
 +    st.MasterBrightMode = (mb >> 14) & 0x3;
 +    st.MasterBrightEVY = std::min<int>(mb & 0x1F, 16);
 +    if (hasBG3)
++    {
 +        BuildWingRows(st, rendA);
++        if (has3D)
++            BuildWingObjs(st, rendA);
++    }
 +    return st;
++}
++
++// A battle's scenery sprites (the platforms and the trainer sliding in, behind the battle's
++// 3D) the screen shows part of, drawn on past its sides from their own tiles, after
++// PokeDaisy's (pk_nds_wide.cpp). Settled, the platforms are in BG3 too, which goes on past
++// the screen by itself; while they slide in they are sprites only, cut at the old edges.
++// Not a sprite wholly off the screen (its 9-bit x could put it on either side, and a game
++// parks the ones it doesn't use there) unless it's the next piece of one that's drawn:
++// flush beside it, the same row, size, palette and priority (a platform is 64-pixel pieces).
++void VKRenderer::BuildWingObjs(Wing3DState& st, VKRenderer2D* rendA)
++{
++    const u32 disp = rendA->DispCnt;
++    if (!(disp & (1 << 12)) || !(rendA->LayerEnable & (1 << 4)))
++        return;
++    const int cols = std::min(Wing3DState::kObjCols, (st.ViewWidth - 256 + 1) / 2);
++    if (cols <= 0)
++        return;
++    const int bg0Prio = rendA->BGCnt[0] & 3;
++
++    static const int sizes[3][4][2] = {
++        {{8, 8}, {16, 16}, {32, 32}, {64, 64}}, {{16, 8}, {32, 8}, {32, 16}, {64, 32}}, {{8, 16}, {8, 32}, {16, 32}, {32, 64}},
++    };
++    struct Piece { u16 a0, a1, a2; int x, y, w, h, prio, idx; };
++    Piece drawn[128], off[128];
++    int numDrawn = 0, numOff = 0;
++    for (int i = 0; i < 128; i++)
++    {
++        const u16 a0 = rendA->OAM[i * 4], a1 = rendA->OAM[i * 4 + 1], a2 = rendA->OAM[i * 4 + 2];
++        if (a0 & 0x100) continue;                     // affine: not read
++        if (a0 & 0x200) continue;                     // hidden
++        if (((a0 >> 10) & 3) >= 2) continue;          // OBJ window, bitmap
++        const int shape = (a0 >> 14) & 3;
++        if (shape == 3) continue;
++        const int prio = (a2 >> 10) & 3;
++        if (prio <= bg0Prio) continue;                // over the 3D: the boxes, carried by the row plan
++        const int w = sizes[shape][(a1 >> 14) & 3][0], h = sizes[shape][(a1 >> 14) & 3][1];
++        int x = a1 & 0x1FF, y = a0 & 0xFF;
++        if (x >= 256) x -= 512;
++        if (y >= 192) y -= 256;
++        if (y >= 192 || y + h <= 0) continue;
++        const Piece p {a0, a1, a2, x, y, w, h, prio, i};
++        if (x < 256 && x + w > 0) drawn[numDrawn++] = p;
++        else off[numOff++] = p;
++    }
++    // the off-screen pieces that go on from a drawn one, either way their x reads
++    for (bool more = numOff > 0 && numDrawn > 0; more;)
++    {
++        more = false;
++        for (int i = 0; i < numOff && !more; i++)
++        {
++            Piece o = off[i];
++            for (int j = 0; j < numDrawn && !more; j++)
++            {
++                const Piece& c = drawn[j];
++                if (o.y != c.y || o.h != c.h || o.w != c.w || o.prio != c.prio || (o.a2 >> 12) != (c.a2 >> 12))
++                    continue;
++                for (int ox : {o.x, o.x + 512, o.x - 512})
++                {
++                    if (ox + o.w != c.x && c.x + c.w != ox)
++                        continue;
++                    o.x = ox;
++                    drawn[numDrawn++] = o;
++                    off[i] = off[--numOff];
++                    more = true;
++                    break;
++                }
++            }
++        }
++    }
++    // only the ones reaching past a side; front-most last (priority, then OAM order)
++    Piece reach[128];
++    int numReach = 0;
++    for (int i = 0; i < numDrawn; i++)
++        if (drawn[i].x < 0 || drawn[i].x + drawn[i].w > 256)
++            reach[numReach++] = drawn[i];
++    if (!numReach)
++        return;
++    std::sort(reach, reach + numReach, [](const Piece& a, const Piece& b)
++              { return a.prio != b.prio ? a.prio > b.prio : a.idx > b.idx; });
++
++    auto objPixel = [&](u16 a0, u16 a1, u16 a2, int w, int h, int px, int py) -> u16
++    {
++        if (a1 & 0x2000) py = h - 1 - py;
++        if (a1 & 0x1000) px = w - 1 - px;
++        const bool c256 = (a0 & 0x2000) != 0;
++        u32 tile = a2 & 0x3FF;
++        if (disp & 0x10) tile = (tile << ((disp >> 20) & 3)) + (u32)(((py >> 3) * (w >> 3)) << (c256 ? 1 : 0));
++        else             tile += (u32)(py >> 3) * 0x20;
++        u32 addr = tile << 5, ci;
++        if (c256)
++        {
++            addr += (u32)((py & 7) << 3) + (u32)((px & ~7) << 3) + (u32)(px & 7);
++            ci = GPU.ReadVRAM_AOBJ<u8>(addr & 0x3FFFF);
++        }
++        else
++        {
++            addr += (u32)((py & 7) << 2) + (u32)((px & ~7) << 2) + (u32)((px & 7) >> 1);
++            const u8 b = GPU.ReadVRAM_AOBJ<u8>(addr & 0x3FFFF);
++            ci = (px & 1) ? (b >> 4) : (b & 0xF);
++        }
++        if (!ci)
++            return 0;
++        const u32 pal = a2 >> 12;
++        u16 c;
++        if (c256 && (disp & 0x80000000u))
++            c = GPU.GPU2D_A.GetOBJExtPal()[pal * 256 + ci];
++        else
++        {
++            const u32 i = 0x200 + (c256 ? ci : pal * 16 + ci) * 2;
++            c = (u16)(GPU.Palette[i] | (GPU.Palette[i + 1] << 8));
++        }
++        return (u16)(0x8000u | (c & 0x7FFF));
++    };
++
++    memset(st.Obj, 0, sizeof(st.Obj));
++    bool any = false;
++    for (int k = 0; k < numReach; k++)
++    {
++        const Piece& p = reach[k];
++        for (int side = 0; side < 2; side++)
++        {
++            // the margin columns this piece covers: x = -1 - c (left), 256 + c (right)
++            int c0, c1;
++            if (side == 0) { c0 = std::max(0, -(p.x + p.w)); c1 = std::min(cols - 1, -1 - p.x); }
++            else           { c0 = std::max(0, p.x - 256);    c1 = std::min(cols - 1, p.x + p.w - 257); }
++            if (c0 > c1)
++                continue;
++            for (int r = std::max(0, p.y); r < std::min(192, p.y + p.h); r++)
++                for (int c = c0; c <= c1; c++)
++                {
++                    const int x = side ? 256 + c : -1 - c;
++                    const u16 v = objPixel(p.a0, p.a1, p.a2, p.w, p.h, x - p.x, r - p.y);
++                    if (v)
++                    {
++                        st.Obj[side][r][c] = v;
++                        any = true;
++                    }
++                }
++        }
++    }
++    if (!any)
++        return;
++    st.HasObj = true;
++    const u16 bld = rendA->BlendCnt;
++    const int eff = (bld >> 6) & 0x3;
++    if ((eff == 2 || eff == 3) && (bld & (1 << 4)))
++        st.ObjBright = eff | (std::min<int>(rendA->EVY, 16) << 8);
 +}
 +
 +// The battle margins' plan per DS row, after PokeDaisy's (pk_nds_wide.cpp):
@@ -859,7 +1008,7 @@ index 219531f..d87735e 100644
  u64 VKRenderer::CutDowns() const
  {
      return static_cast<const VKRenderer3D*>(Rend3D.get())->CutDowns();
-@@ -3145,7 +3508,7 @@ void VKRenderer::ComposeFused(int l0, int l1, bool last)
+@@ -3145,7 +3657,7 @@ void VKRenderer::ComposeFused(int l0, int l1, bool last)
          // (a 3D layer drawn at the lower scale: nearest, or linear with
          // MELONDS_VK_DYNRES_FILTER=1)
          VkSampler smp3d = border3d ? border : repeat;
@@ -868,7 +1017,7 @@ index 219531f..d87735e 100644
              smp3d = border3d ? GetSampler(VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER, false, true)
                               : GetSampler(VK_SAMPLER_ADDRESS_MODE_REPEAT, VK_SAMPLER_ADDRESS_MODE_REPEAT, false, true);
          const VkSampler samplers[12] = {edge, edge, smp3d, border, repeat, repeat, edge, edge, repeat, edge, edge, repeat};
-@@ -3944,6 +4307,11 @@ void VKRenderer::DoCapture(int ystart, int yend, bool last, CapturePart part)
+@@ -3944,6 +4456,11 @@ void VKRenderer::DoCapture(int ystart, int yend, bool last, CapturePart part)
      CaptureConfig.uInvCaptureSize[1] = 1.f / (float)dstheight;
  
      CaptureConfig.uSrcALayer = srcA;
@@ -881,10 +1030,10 @@ index 219531f..d87735e 100644
      if (srcB == 0)
          CaptureConfig.uSrcBOffset = 64 * srcBoffset;
 diff --git a/core/src/GPU_Vulkan.h b/core/src/GPU_Vulkan.h
-index d660372..b4262ec 100644
+index d660372..71f0862 100644
 --- a/core/src/GPU_Vulkan.h
 +++ b/core/src/GPU_Vulkan.h
-@@ -128,6 +128,39 @@ public:
+@@ -128,6 +128,46 @@ public:
      // A frame that ran no VBlank leaves this as the previous frame left it
      bool OutputValid() const { return FPOutputValid[OutputIndex()]; }
      int GetScaleFactor() const { return ScaleFactor; }
@@ -917,6 +1066,13 @@ index d660372..b4262ec 100644
 +        // side's fill and cap words, [2] / [3] the right side's (see BuildWingRows())
 +        bool HasRows = false;
 +        u32 Rows[192][4] {};
++        // The battle's scenery sprites (the platforms, the trainer: behind the 3D) on past the
++        // screen's sides, drawn from their own tiles (see BuildWingObjs()): per side, row and
++        // margin column (0: the first past the screen), 0 clear, else 0x8000 | BGR555
++        static constexpr int kObjCols = 64;
++        bool HasObj = false;
++        int ObjBright = 0;          // BLDCNT brightness on sprites: mode | (EVY << 8)
++        u16 Obj[2][192][kObjCols] {};
 +    };
 +    Wing3DState GetWing3DState();
 +    // the 3D seam fix (VKRenderer3D::SetSeamFix), in DS pixels
@@ -924,7 +1080,7 @@ index d660372..b4262ec 100644
      // The 3D scene at a scale of its own under the renderer's (a frontend
      // whose panels show the renderer's scale 1:1 composes the screens at
      // that scale, effect and all, while the player asked for a lower 3D
-@@ -597,7 +630,9 @@ private:
+@@ -597,7 +637,9 @@ private:
          u32 uBlendFactors[2];
          float uSrcAOffset[192];
          float uSrcBColorFactor;
@@ -935,7 +1091,7 @@ index d660372..b4262ec 100644
      } CaptureConfig {};
  
      // images
-@@ -874,6 +909,14 @@ private:
+@@ -874,6 +916,15 @@ private:
  
      u32 DispCntA {}, DispCntB {};
      u16 MasterBrightnessA {}, MasterBrightnessB {};
@@ -947,6 +1103,7 @@ index d660372..b4262ec 100644
 +    u16 WingSureColour[2][192] {};
 +    u16 WingSureAge[2][192] {};
 +    void BuildWingRows(Wing3DState& st, VKRenderer2D* rendA);
++    void BuildWingObjs(Wing3DState& st, VKRenderer2D* rendA);
      u32 CaptureCnt {};
  
      bool NeedPartialRender {};
@@ -1098,6 +1255,301 @@ index 621267f..1a743b0 100644
      return textureLod(Tex3D, bgpos / vec2(s1.xy), 0);
  }
  
+diff --git a/frontend/Audio.cpp b/frontend/Audio.cpp
+index 7b5a0ee..0edd3a6 100644
+--- a/frontend/Audio.cpp
++++ b/frontend/Audio.cpp
+@@ -308,7 +308,12 @@ bool AudioOut::Init(int targetMs)
+     // the repeats of one bridge
+     Bridging.Reserve(kHistFrames + RingFrames + 8 * kMaxLag);
+     Feeding.Reserve(kHistFrames + 4096);
+-    FfTail.assign((size_t)kFadeFrames * 2, 0);
++    {
++        const int seq = Rate * kFfSeqMs / 1000, seek = Rate * kFfSeekMs / 1000;
++        FfIn.assign((size_t)(Rate / 2 + seq + seek + 8192) * 2, 0);   // half a second of input, a block more
++        FfTail.assign((size_t)(Rate * kFfOverlapMs / 1000 + 1) * 2, 0);
++        FfMono.assign((size_t)(seek + seq) + 1, 0.0f);
++    }
+     if (!AudioServerUp())
+     {
+         StartDeferredOpen();
+@@ -653,8 +658,9 @@ void AudioOut::Resume()
+         LastLate = FeedIndex - 100000;
+         BridgeSeen = BridgeSum.load(std::memory_order_relaxed);
+         // (a fast forward goes on after the pause from a queue of nothing: no joint to make)
+-        FfSkipping = false;
++        FfInLen = 0;
+         FfTailLen = 0;
++        FfSkipFrac = 0;
+         JumpTo.store(0, std::memory_order_relaxed);
+     }
+     FadeInReq.store(true, std::memory_order_release);
+@@ -667,8 +673,13 @@ void AudioOut::SetFastForward(bool on)
+     if (on == FfOn)
+         return;
+     FfOn = on;
+-    FfSkipping = false;
+-    FfTailLen = 0;
++    // on: the stretch goes on from the block after the last one queued; off: the
++    // input left over is dropped and the overlap held stays, for the next block to
++    // fade in from
++    FfInLen = 0;
++    FfSkipFrac = 0;
++    if (on)
++        FfTailLen = 0;
+     FfQuiet.store(on, std::memory_order_relaxed);
+     NoteFeed('f', WritePos.load(std::memory_order_relaxed), on ? 1 : 0, (int)(WritePos.load(std::memory_order_relaxed) - ReadPos.load(std::memory_order_acquire)));
+     if (on)
+@@ -694,55 +705,125 @@ void AudioOut::SetFastForward(bool on)
+ // fill the queue as this block finds it, Block the got frames of the block
+ void AudioOut::FeedFastForward(uint64_t w, int fill, int got)
+ {
+-    if (got <= 0)
+-        return;
+-    const int usual = TargetFrames.load(std::memory_order_relaxed);
+-    const int cap = usual + Rate * kFfPieceMs / 1000;
+-    int16_t* src = Block.data();
+-    if (FfSkipping)
++    const int cap = (int)(FfIn.size() / 2);
++    if (got > 0)
+     {
+-        if (fill > usual)
++        // (more waiting than half a second: the oldest goes, the stretch can't keep up)
++        if (FfInLen + got > cap)
+         {
+-            FfDropped.fetch_add(got, std::memory_order_relaxed);
+-            return;
++            const int drop = std::min(FfInLen, FfInLen + got - cap);
++            memmove(FfIn.data(), FfIn.data() + (size_t)drop * 2, (size_t)(FfInLen - drop) * 4);
++            FfInLen -= drop;
++            FfDropped.fetch_add(drop, std::memory_order_relaxed);
+         }
+-        // played down: this block goes in, fading in over what would have followed the last one kept
+-        FfSkipping = false;
+-        const int xf = std::min(FfTailLen, got);
+-        for (int i = 0; i < xf; i++)
++        const int put = std::min(got, cap - FfInLen);
++        memcpy(FfIn.data() + (size_t)FfInLen * 2, Block.data(), (size_t)put * 4);
++        FfInLen += put;
++    }
++    const int seq = Rate * kFfSeqMs / 1000, ov = Rate * kFfOverlapMs / 1000;
++    const int usual = TargetFrames.load(std::memory_order_relaxed);
++    while (fill < usual + (seq - ov))
++    {
++        const int before = FfInLen;
++        FfStep(w, fill);
++        if (FfInLen == before)
++            break;   // not enough input yet
++    }
++    WritePos.store(w, std::memory_order_release);
++}
++
++// One step of the fast forward's stretch (see SetFastForward()): kFfSeqMs - kFfOverlapMs
++// of sound queued at w (w and fill moved on), the input moved on by the tempo times that
++void AudioOut::FfStep(uint64_t& w, int& fill)
++{
++    const int seq = Rate * kFfSeqMs / 1000, ov = Rate * kFfOverlapMs / 1000, seek = Rate * kFfSeekMs / 1000;
++    const int out = seq - ov;
++    if (FfInLen < seek + seq)
++        return;
++    const int16_t* in = FfIn.data();
++
++    // the start that goes on best from the overlap held: the most alike (normalised
++    // cross-correlation, mono, every other frame, then the best's neighbours)
++    int best = 0;
++    if (FfTailLen == ov)
++    {
++        float* m = FfMono.data();
++        const int n = seek + ov;
++        for (int i = 0; i < n; i++)
++            m[i] = (float)in[i * 2] + (float)in[i * 2 + 1];
++        float t[1024];
++        const int tl = std::min(ov, 1024);
++        for (int i = 0; i < tl; i++)
++            t[i] = (float)FfTail[i * 2] + (float)FfTail[i * 2 + 1];
++        auto score = [&](int o) -> float
+         {
+-            const float g = (i + 0.5f) / xf;
+-            for (int ch = 0; ch < 2; ch++)
++            float c = 0, e = 1e-3f;
++            for (int i = 0; i < tl; i += 2)
+             {
+-                const float v = FfTail[i * 2 + ch] * (1.0f - g) + src[i * 2 + ch] * g;
+-                src[i * 2 + ch] = (int16_t)std::clamp(lrintf(v), -32768L, 32767L);
++                c += t[i] * m[o + i];
++                e += m[o + i] * m[o + i];
+             }
++            return c / sqrtf(e);
++        };
++        float bestScore = -1e30f;
++        for (int o = 0; o < seek; o += 2)
++        {
++            const float sc = score(o);
++            if (sc > bestScore) { bestScore = sc; best = o; }
+         }
+-        FfJoints.fetch_add(1, std::memory_order_relaxed);
+-        NoteFeed('J', w, got, fill, xf);
++        for (int o : {best - 1, best + 1})
++            if (o >= 0 && o < seek)
++            {
++                const float sc = score(o);
++                if (sc > bestScore) { bestScore = sc; best = o; }
++            }
+     }
+-    else if (fill + got > cap)
+-    {
+-        // a piece is queued: this block and the next ones are skipped, this
+-        // one's start kept for the joint (it is what follows the queue)
+-        FfSkipping = true;
+-        FfTailLen = std::min(got, kFadeFrames);
+-        memcpy(FfTail.data(), src, (size_t)FfTailLen * 4);
+-        FfDropped.fetch_add(got, std::memory_order_relaxed);
++
++    const int space = (int)RingFrames - fill;
++    if (space < out)
++    {
++        Overflows += out;
+         return;
+     }
+-    const int space = (int)RingFrames - fill;
+-    const int put = std::min(got, space);
+-    if (put < got)
+-        Overflows += got - put;
+     const uint32_t mask = RingFrames - 1;
+-    for (int i = 0; i < put; i++)
++    const int16_t* src = in + (size_t)best * 2;
++    for (int i = 0; i < out; i++)
+     {
+         const uint32_t idx = (uint32_t)((w + i) & mask) * 2;
+-        Ring[idx + 0] = src[i * 2 + 0];
+-        Ring[idx + 1] = src[i * 2 + 1];
++        if (i < ov && FfTailLen == ov)
++        {
++            // the crossfade from the way the last step went on
++            const float g = (i + 0.5f) / ov;
++            for (int ch = 0; ch < 2; ch++)
++            {
++                const float v = FfTail[i * 2 + ch] * (1.0f - g) + src[i * 2 + ch] * g;
++                Ring[idx + ch] = (int16_t)std::clamp(lrintf(v), -32768L, 32767L);
++            }
++        }
++        else
++        {
++            Ring[idx + 0] = src[i * 2 + 0];
++            Ring[idx + 1] = src[i * 2 + 1];
++        }
+     }
+-    WritePos.store(w + put, std::memory_order_release);
++    memcpy(FfTail.data(), src + (size_t)out * 2, (size_t)ov * 4);
++    FfTailLen = ov;
++    w += out;
++    fill += out;
++    FfJoints.fetch_add(1, std::memory_order_relaxed);
++
++    // the tempo: as fast as the input comes (the more waiting past a step's worth, the
++    // faster; at least full speed), so the sound keeps up with the picture at any speed
++    const int keep = seek + seq + Rate / 50;
++    const double tempo = std::clamp(1.0 + 24.0 * (FfInLen - keep) / (double)Rate, 1.0, 16.0);
++    FfSkipFrac += tempo * out;
++    int skip = (int)FfSkipFrac;
++    FfSkipFrac -= skip;
++    skip = std::min(skip, FfInLen);
++    memmove(FfIn.data(), FfIn.data() + (size_t)skip * 2, (size_t)(FfInLen - skip) * 4);
++    FfInLen -= skip;
++    if (skip > out)
++        FfDropped.fetch_add(skip - out, std::memory_order_relaxed);
+ }
+ 
+ void AudioOut::ErrorCallback(AAudioStreamStruct* stream, void* user, int32_t error)
+@@ -958,8 +1039,23 @@ void AudioOut::Feed(melonDS::NDS& nds)
+             }
+         }
+ 
+-        const int16_t* src = Feeding.Work.data() + kHistFrames * 2;
++        int16_t* src = Feeding.Work.data() + kHistFrames * 2;
+         const int out = Feeding.Len - kHistFrames;
++        if (FfTailLen > 0)
++        {
++            // the first block after a fast forward: in from the way the stretched sound went on
++            const int xf = std::min(FfTailLen, out);
++            for (int i = 0; i < xf; i++)
++            {
++                const float g = (i + 0.5f) / xf;
++                for (int ch = 0; ch < 2; ch++)
++                {
++                    const float v = FfTail[i * 2 + ch] * (1.0f - g) + src[i * 2 + ch] * g;
++                    src[i * 2 + ch] = (int16_t)std::clamp(lrintf(v), -32768L, 32767L);
++                }
++            }
++            FfTailLen = 0;
++        }
+         int space = (int)RingFrames - fill;
+         int put = std::min(out, space);
+         if (put < out)
+diff --git a/frontend/Audio.h b/frontend/Audio.h
+index 6fe9e15..caf7dd0 100644
+--- a/frontend/Audio.h
++++ b/frontend/Audio.h
+@@ -146,17 +146,19 @@ public:
+ 
+     // Fast forward (main.cpp's FastForwardState): every emulated frame still
+     // feeds its samples, several frames a display period, and the sound plays
+-    // at its own pitch, in pieces, as drastic-nano's does. A block goes into
+-    // the queue while the queue stays under the usual level plus a piece
+-    // (kFfPieceMs); past that the blocks are dropped until the queue has played
+-    // down to the usual level, and the block that goes in then fades in over
+-    // the 5 ms that would have followed the last one kept, so a joint never
+-    // clicks. The player hears pieces of the game's sound of at least
+-    // kFfPieceMs with the time between them skipped, at most a piece behind
+-    // the picture. Nothing is spliced and the skew stays as it was meanwhile.
++    // on unbroken at its own pitch, only faster: it is time-stretched (WSOLA,
++    // as SoundTouch does it) into real time. The blocks wait in FfIn; each
++    // step plays kFfSeqMs of them, the start matched (within kFfSeekMs) to the
++    // way the last step's sound went on and crossfaded into it over
++    // kFfOverlapMs, then moves on through the input by the tempo times what it
++    // played. The tempo follows the input waiting (as fast as the frames come,
++    // whatever the speed reached), and steps are made while the queue is under
++    // the usual level plus one. The skew stays as it was meanwhile.
+     // Off again: the queue goes back to the usual level at once (a 5 ms
+     // crossfade in the callback from the oldest audio queued to the newest),
+-    // so the sound is in time with the picture from the first frame. Any
++    // so the sound is in time with the picture from the first frame, and the
++    // first block after the fast forward fades in from the way the stretched
++    // sound went on (no click at the joint). Any
+     // thread, between two Feeds (the feed thread drained); the unlock chime
+     // (PlayCue()) waits while it is on, as it did while the sound was muted
+     void SetFastForward(bool on);
+@@ -186,8 +188,8 @@ public:
+         uint64_t Paced = 0;         // frames added for the pace
+         double GentleUsAvg = 0;     // the gentle path's own time per feed (joints included), us
+         int GentleUsMax = 0;
+-        uint64_t FfDropped = 0;     // fast forward: frames of the game's sound skipped between pieces
+-        uint64_t FfJoints = 0;      // ... and the joints made
++        uint64_t FfDropped = 0;     // fast forward: frames of the game's sound passed over by the stretch
++        uint64_t FfJoints = 0;      // ... and the steps made
+     };
+     // stats since the last call
+     Stats TakeStats();
+@@ -251,11 +253,15 @@ private:
+     void MixCue(int16_t* out, uint32_t frames);
+ 
+     // fast forward (see SetFastForward(); the emulator side under TailLock)
+-    static constexpr int kFfPieceMs = 70;
++    static constexpr int kFfSeqMs = 40, kFfOverlapMs = 8, kFfSeekMs = 15;
+     bool FfOn = false;
+-    bool FfSkipping = false;              // blocks are dropped until the queue is back at the usual level
+-    std::vector<int16_t> FfTail;          // the start of the first block dropped: what followed the queue
+-    int FfTailLen = 0;
++    std::vector<int16_t> FfIn;            // the game's sound waiting for the stretch (stereo)
++    int FfInLen = 0;                      // frames in FfIn
++    std::vector<int16_t> FfTail;          // the way the last step's sound went on (its overlap), and
++    int FfTailLen = 0;                    // after the fast forward what the next block fades in from
++    double FfSkipFrac = 0;                // the input step's fraction carried
++    std::vector<float> FfMono;            // the search's scratch
++    void FfStep(uint64_t& w, int& fill);
+     std::atomic<uint64_t> FfDropped {0}, FfJoints {0};   // (TakeStats() reads them on another thread)
+     bool ReBase = false;                  // the next Feed takes ReadPos as its start (after a jump)
+     std::atomic<bool> FfQuiet {false};    // the callback leaves the cue out
 diff --git a/frontend/CMakeLists.txt b/frontend/CMakeLists.txt
 index a6a813a..ebfb275 100644
 --- a/frontend/CMakeLists.txt
@@ -1188,7 +1640,7 @@ index 79860cf..79faca8 100644
  // Per-screen scale (drastic-nano's Per-Screen Scale, Top / Bottom Screen Scale rows): each DS
  // screen drawn at its own size inside its panel's aspect fit, centred: a percent of the fit
 diff --git a/frontend/VkPresent.cpp b/frontend/VkPresent.cpp
-index 5b1250b..fe5ea41 100644
+index 5b1250b..3bc1a2c 100644
 --- a/frontend/VkPresent.cpp
 +++ b/frontend/VkPresent.cpp
 @@ -34,6 +34,7 @@
@@ -1199,10 +1651,13 @@ index 5b1250b..fe5ea41 100644
  #include "PanelColour.h"
  #include "PipelineCacheFile.h"
  #include "ScreenFx.h"
-@@ -51,13 +52,19 @@ static const u32 kScreenVS_spv[] =
+@@ -51,13 +52,22 @@ static const u32 kScreenVS_spv[] =
  static const u32 kScreenFS_spv[] =
  #include "frontend_shaders/ScreenFS.spv.inc"
  ;
++// the wing pass's WingRows block: the row plan, then the scenery sprites' plane
++static constexpr VkDeviceSize kWingRowsBytes =
++    sizeof(VKRenderer::Wing3DState::Rows) + sizeof(VKRenderer::Wing3DState::Obj);
 +static const u32 kScreenWingFS_spv[] =
 +#include "frontend_shaders/ScreenWingFS.spv.inc"
 +;
@@ -1220,7 +1675,7 @@ index 5b1250b..fe5ea41 100644
  static const u32 kScreenFxColourFS_spv[] =
  #include "frontend_shaders/ScreenFxFS_Colour.spv.inc"
  ;
-@@ -114,6 +121,71 @@ struct PanelPush
+@@ -114,6 +124,71 @@ struct PanelPush
      int Panel;
  };
  
@@ -1292,7 +1747,7 @@ index 5b1250b..fe5ea41 100644
  using OverlayQuad = VKRenderer::PanelOverlayQuad;
  using OverlayList = std::array<OverlayQuad, VKRenderer::kOverlaySlots>;
  using ColourPass = VkPresent::ColourPass;
-@@ -126,6 +198,28 @@ void RecordColour(VkCommandBuffer cmd, VkPipelineLayout layout, u32 setIndex, co
+@@ -126,6 +201,28 @@ void RecordColour(VkCommandBuffer cmd, VkPipelineLayout layout, u32 setIndex, co
      vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, setIndex, 1, &cp.Set, 1, &cp.Offset[panel]);
  }
  
@@ -1321,7 +1776,7 @@ index 5b1250b..fe5ea41 100644
  // a panel's part just cleared to black, in the colour black has on that panel
  void RecordGround(VkCommandBuffer cmd, const ColourPass& cp, int panel, const VkRect2D& part)
  {
-@@ -198,7 +292,8 @@ void RecordBoxes(VkCommandBuffer cmd, const OverlayQuad* q, int n, const ColourP
+@@ -198,7 +295,8 @@ void RecordBoxes(VkCommandBuffer cmd, const OverlayQuad* q, int n, const ColourP
  void RecordScreenPass(VkCommandBuffer cmd, VkImage image, VkImageView view, u32 w, u32 h, u32 family,
                        const PanelPush* pushes, int npush, VkPipeline pipeline, VkPipelineLayout layout,
                        const OverlayQuad* quads = nullptr, int nquads = 0, const ColourPass& colour = ColourPass {},
@@ -1331,7 +1786,7 @@ index 5b1250b..fe5ea41 100644
  {
      // the previous contents are discarded: no ownership transfer back from the display
      VkImageMemoryBarrier2 acq {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
-@@ -254,6 +349,8 @@ void RecordScreenPass(VkCommandBuffer cmd, VkImage image, VkImageView view, u32
+@@ -254,6 +352,8 @@ void RecordScreenPass(VkCommandBuffer cmd, VkImage image, VkImageView view, u32
                             sizeof(pp.Pc), &pp.Pc);
          vkCmdDraw(cmd, 3, 1, 0, 0);
      }
@@ -1340,7 +1795,7 @@ index 5b1250b..fe5ea41 100644
      // (the boxes over the finished picture, in the same pass)
      RecordBoxes(cmd, quads, nquads, colour);
      vkCmdEndRendering(cmd);
-@@ -438,7 +535,8 @@ void PlanFxPasses(FxDraw* draws, int n, const Vulkan::Context& ctx, u32 w, u32 h
+@@ -438,7 +538,8 @@ void PlanFxPasses(FxDraw* draws, int n, const Vulkan::Context& ctx, u32 w, u32 h
  // it that changed (the image comes back from the display with its contents)
  void RecordFxPass(VkCommandBuffer cmd, VkImage image, VkImageView view, u32 family, const FxDraw* draws, int n,
                    bool keep, VkPipeline pipeline, VkPipelineLayout layout, const FxRects& rects, const OverlayQuad* quads,
@@ -1350,7 +1805,7 @@ index 5b1250b..fe5ea41 100644
  {
      const VkPipeline plainPipeline = pipeline;
      const VkPipelineLayout plainLayout = layout;
-@@ -529,6 +627,8 @@ void RecordFxPass(VkCommandBuffer cmd, VkImage image, VkImageView view, u32 fami
+@@ -529,6 +630,8 @@ void RecordFxPass(VkCommandBuffer cmd, VkImage image, VkImageView view, u32 fami
              vkCmdSetScissor(cmd, 0, 1, &rects.R[r]);
              vkCmdDraw(cmd, 3, 1, 0, 0);
          }
@@ -1359,7 +1814,7 @@ index 5b1250b..fe5ea41 100644
          // the overlay's boxes over the effect's picture, in the same pass
          if (d.QuadCount)
              RecordBoxes(cmd, quads + d.QuadFirst, d.QuadCount, colour);
-@@ -624,7 +724,7 @@ bool VkPresent::Init(Context& ctx, PFN_vkGetInstanceProcAddr gipa, DrmScanout& d
+@@ -624,7 +727,7 @@ bool VkPresent::Init(Context& ctx, PFN_vkGetInstanceProcAddr gipa, DrmScanout& d
      {
          // (tests: scanout images the GPU can read back, ShotScanout())
          const char* env = getenv("MELONDS_NANO_SHOT_SCANOUT");
@@ -1368,7 +1823,7 @@ index 5b1250b..fe5ea41 100644
          if (ScanoutReadable)
              fprintf(stderr, "vk: MELONDS_NANO_SHOT_SCANOUT=1, the scanout images are made readable\n");
      }
-@@ -1047,9 +1147,9 @@ bool VkPresent::CreatePipeline(const std::string& screenShaderPath)
+@@ -1047,9 +1150,9 @@ bool VkPresent::CreatePipeline(const std::string& screenShaderPath)
      if (vkCreatePipelineLayout(dev, &pl, nullptr, &Layout) != VK_SUCCESS)
          return false;
  
@@ -1380,7 +1835,7 @@ index 5b1250b..fe5ea41 100644
      dp.poolSizeCount = 1;
      dp.pPoolSizes = &ps;
      if (vkCreateDescriptorPool(dev, &dp, nullptr, &Pool) != VK_SUCCESS)
-@@ -1086,6 +1186,46 @@ bool VkPresent::CreatePipeline(const std::string& screenShaderPath)
+@@ -1086,6 +1189,46 @@ bool VkPresent::CreatePipeline(const std::string& screenShaderPath)
          return false;
      }
  
@@ -1427,18 +1882,22 @@ index 5b1250b..fe5ea41 100644
      // the copy pass with an LCD effect: every effect in one pipeline (the
      // effect is a push constant), made now so a change in the menu costs
      // nothing; its set: the screen (linear) and the factor tile (nearest,
-@@ -1119,6 +1259,66 @@ bool VkPresent::CreatePipeline(const std::string& screenShaderPath)
+@@ -1119,6 +1262,70 @@ bool VkPresent::CreatePipeline(const std::string& screenShaderPath)
      return true;
  }
  
 +uint32_t VkPresent::StreamWingRows(VKRenderer& vk, const VKRenderer::Wing3DState& st)
 +{
 +    Scheduler& sched = vk.GetScheduler();
-+    StreamAlloc a = sched.Stream(sizeof(st.Rows), Ctx->Props.limits.minUniformBufferOffsetAlignment);
++    // the row plan, then the scenery sprites' plane (left as it is when there are none: the
++    // shader reads it only with HasObj)
++    StreamAlloc a = sched.Stream(kWingRowsBytes, Ctx->Props.limits.minUniformBufferOffsetAlignment);
 +    if (st.HasRows)
 +        memcpy(a.Ptr, st.Rows, sizeof(st.Rows));
 +    else
 +        memset(a.Ptr, 0, sizeof(st.Rows));
++    if (st.HasObj)
++        memcpy((u8*)a.Ptr + sizeof(st.Rows), st.Obj, sizeof(st.Obj));
 +    return (u32)a.Offset;
 +}
 +
@@ -1479,7 +1938,7 @@ index 5b1250b..fe5ea41 100644
 +        w[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
 +        w[i].pImageInfo = &ii[i];
 +    }
-+    const VkDescriptorBufferInfo bi {rows, 0, sizeof(VKRenderer::Wing3DState::Rows)};
++    const VkDescriptorBufferInfo bi {rows, 0, kWingRowsBytes};
 +    w[3].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
 +    w[3].dstSet = set;
 +    w[3].dstBinding = 3;
@@ -1494,7 +1953,7 @@ index 5b1250b..fe5ea41 100644
  VkDescriptorSet VkPresent::GetFxSet(VKRenderer& vk, VkImageView view)
  {
      auto it = FxSets.find(view);
-@@ -1486,7 +1686,7 @@ float VkPresent::ScreenFraction(int panel) const
+@@ -1486,7 +1693,7 @@ float VkPresent::ScreenFraction(int panel) const
  
  bool VkPresent::DirectPossible(VKRenderer& vk) const
  {
@@ -1503,7 +1962,7 @@ index 5b1250b..fe5ea41 100644
          return false;
      // (a panel's colour matrix in force: the copy pass applies it as it writes the panel's pixels)
      if (ColourOn) [[unlikely]]
-@@ -1610,6 +1810,19 @@ bool VkPresent::MakeColourPipelines()
+@@ -1610,6 +1817,19 @@ bool VkPresent::MakeColourPipelines()
              ok = ColourFxPipeline != VK_NULL_HANDLE;
          }
      }
@@ -1523,7 +1982,7 @@ index 5b1250b..fe5ea41 100644
      if (!ok)
      {
          // (all or nothing: a copy with the matrix next to one without would flicker)
-@@ -1824,7 +2037,7 @@ void VkPresent::Present(VKRenderer& vk, int slotIndex, int frame, PresentDone do
+@@ -1824,7 +2044,7 @@ void VkPresent::Present(VKRenderer& vk, int slotIndex, int frame, PresentDone do
                  SubmitAndHandOver(vk, s, std::move(done));
                  return;
              }
@@ -1532,7 +1991,7 @@ index 5b1250b..fe5ea41 100644
              RecordFxCopy(vk, s, Canvas, true, CanvasShown, frame, part ? s.FxDirty : nullptr);
              s.FxValid = true;
              s.FxScale = CanvasShown;
-@@ -1939,6 +2152,12 @@ void VkPresent::RecordPlainCopy(VKRenderer& vk, Slot& s, Image& out, int frame,
+@@ -1939,6 +2159,12 @@ void VkPresent::RecordPlainCopy(VKRenderer& vk, Slot& s, Image& out, int frame,
          if (!dup && !Sets.count(std::make_pair(out.View, samplers[i])))
              missing++;
      }
@@ -1545,7 +2004,7 @@ index 5b1250b..fe5ea41 100644
      if (missing && Sets.size() + missing > kMaxSets)
      {
          sched.WaitIdle();
-@@ -1947,6 +2166,12 @@ void VkPresent::RecordPlainCopy(VKRenderer& vk, Slot& s, Image& out, int frame,
+@@ -1947,6 +2173,12 @@ void VkPresent::RecordPlainCopy(VKRenderer& vk, Slot& s, Image& out, int frame,
      }
      for (int i = 0; i < npanels && i < 2; i++)
          draws[i].Set = GetSet(out.View, samplers[i]);
@@ -1558,7 +2017,7 @@ index 5b1250b..fe5ea41 100644
  
      sched.EndPass();
      // the overlay's boxes over the top screen as this pass draws it
-@@ -1960,6 +2185,12 @@ void VkPresent::RecordPlainCopy(VKRenderer& vk, Slot& s, Image& out, int frame,
+@@ -1960,6 +2192,12 @@ void VkPresent::RecordPlainCopy(VKRenderer& vk, Slot& s, Image& out, int frame,
      TakeBoxColour(quads.data(), nquads, colour, Drm->TopPanel());
      if (haveOutput)
          sched.UseSampled(out);
@@ -1571,7 +2030,7 @@ index 5b1250b..fe5ea41 100644
      sched.FlushBarriers();
      // begins the command buffer and forgets the recorder state: the commands
      // below go to the same command buffer behind the recorder's back
-@@ -1989,6 +2220,63 @@ void VkPresent::RecordPlainCopy(VKRenderer& vk, Slot& s, Image& out, int frame,
+@@ -1989,6 +2227,64 @@ void VkPresent::RecordPlainCopy(VKRenderer& vk, Slot& s, Image& out, int frame,
          pp.Panel = i;
      }
  
@@ -1590,7 +2049,8 @@ index 5b1250b..fe5ea41 100644
 +        const float row = (float)Drm->PanelRow(topIdx);
 +        const s32 rot = (p.MountDeg == 180) ? 1 : p.Quarters() == 1 ? 2 : p.Quarters() == 3 ? 3 : 0;
 +        const s32 flagBits = (tex3d ? 1 : 0) | (bg3tex ? 2 : 0) | (wingState.BG3Indexed ? 4 : 0) | (wingState.Blend3DToBG3 ? 8 : 0) |
-+                             (wingState.HasRows ? 16 : 0);
++                             (wingState.HasRows ? 16 : 0) | (wingState.HasObj ? 32 : 0) |
++                             ((wingState.ObjBright & 0xFFFF) << 16);
 +        auto addWing = [&](float wx, float ww, float dsX0, float dsX1)
 +        {
 +            if (ww <= 0.5f || wings.Count >= 2)
@@ -1635,7 +2095,7 @@ index 5b1250b..fe5ea41 100644
      // (written here, not through the scheduler: the renderer keeps nothing
      // it composed into this image before, see VKRenderer::SetDirectTarget())
      s.Target.Serial = sched.NextSerial();
-@@ -1997,11 +2285,11 @@ void VkPresent::RecordPlainCopy(VKRenderer& vk, Slot& s, Image& out, int frame,
+@@ -1997,11 +2293,11 @@ void VkPresent::RecordPlainCopy(VKRenderer& vk, Slot& s, Image& out, int frame,
      // emulation thread never waits for the worker to drain here
      sched.Record([push0 = push[0], push1 = push[1], npush, image = s.Image, view = s.View, w = Width, h = Height,
                    pipeline = Pipeline, layout = Layout, family = Ctx->QueueFamily, quads, nquads, colour,
@@ -1649,7 +2109,7 @@ index 5b1250b..fe5ea41 100644
      });
  
  }
-@@ -2504,6 +2792,16 @@ void VkPresent::RecordFxCopy(VKRenderer& vk, Slot& s, Image& src, bool canvas, i
+@@ -2504,6 +2800,16 @@ void VkPresent::RecordFxCopy(VKRenderer& vk, Slot& s, Image& src, bool canvas, i
      const int npanels = std::min(Drm->NumPanels(), 2);
      // the set first (a full pool starts over once the GPU is done with it)
      const VkDescriptorSet set = GetFxSet(vk, src.View);
@@ -1666,7 +2126,7 @@ index 5b1250b..fe5ea41 100644
  
      sched.EndPass();
      // the overlay's boxes over the top screen as the panel shows it
-@@ -2521,6 +2819,12 @@ void VkPresent::RecordFxCopy(VKRenderer& vk, Slot& s, Image& src, bool canvas, i
+@@ -2521,6 +2827,12 @@ void VkPresent::RecordFxCopy(VKRenderer& vk, Slot& s, Image& src, bool canvas, i
      TakeBoxColour(quads.data(), nquads, colour, Drm->TopPanel());
      sched.UseSampled(src);
      sched.UseSampled(FxTile);
@@ -1679,7 +2139,7 @@ index 5b1250b..fe5ea41 100644
      sched.FlushBarriers();
      sched.Rec().Invalidate();
  
-@@ -2792,15 +3096,70 @@ void VkPresent::RecordFxCopy(VKRenderer& vk, Slot& s, Image& src, bool canvas, i
+@@ -2792,15 +3104,71 @@ void VkPresent::RecordFxCopy(VKRenderer& vk, Slot& s, Image& src, bool canvas, i
      s.Target.Serial = sched.NextSerial();
      // (MELONDS_VK_PROFILE lists it as "fx-copy")
      sched.ProfileCopy("fx-copy", false);
@@ -1696,7 +2156,8 @@ index 5b1250b..fe5ea41 100644
 +        const float dsPerPx = 256.0f / a.UW;
 +        const s32 rot = (p.MountDeg == 180) ? 1 : p.Quarters() == 1 ? 2 : p.Quarters() == 3 ? 3 : 0;
 +        const s32 flagBits = (tex3d ? 1 : 0) | (bg3tex ? 2 : 0) | (wingState.BG3Indexed ? 4 : 0) | (wingState.Blend3DToBG3 ? 8 : 0) |
-+                             (wingState.HasRows ? 16 : 0);
++                             (wingState.HasRows ? 16 : 0) | (wingState.HasObj ? 32 : 0) |
++                             ((wingState.ObjBright & 0xFFFF) << 16);
 +        auto addWing = [&](float wx, float ww, float dsX0, float dsX1)
 +        {
 +            if (ww <= 0.5f || wings.Count >= 2)
@@ -1752,7 +2213,7 @@ index 5b1250b..fe5ea41 100644
      });
      sched.ProfileCopy("fx-copy", true);
  
-@@ -3556,15 +3915,26 @@ void VkPresent::Shutdown(Scheduler* sched)
+@@ -3556,15 +3924,26 @@ void VkPresent::Shutdown(Scheduler* sched)
      FxSets.clear();
      if (ColourPipeline) vkDestroyPipeline(dev, ColourPipeline, nullptr);
      if (ColourFxPipeline) vkDestroyPipeline(dev, ColourFxPipeline, nullptr);
@@ -1868,9 +2329,18 @@ index 08433c0..d170a1f 100644
      std::atomic<bool> SyncFdOk {true};
  
 diff --git a/frontend/main.cpp b/frontend/main.cpp
-index 0662bc5..43fed99 100644
+index 0662bc5..63b7e78 100644
 --- a/frontend/main.cpp
 +++ b/frontend/main.cpp
+@@ -63,7 +63,7 @@
+ //
+ // Fast forward (R2, see FastForwardState in main()): the frames run at the
+ // Fast Forward Speed (or flat out), each vblank shows the last frame that could
+-// be done for it, the frames between compose nothing, the sound plays in pieces
++// be done for it, the frames between compose nothing, the sound plays on faster
+ // at its own pitch (AudioOut::SetFastForward()), the emulator leaves room for
+ // the threads that bring the keys in (FastForwardSched.h) and an amber
+ // ">>" sits at the top left; the emulation is the same as at full speed.
 @@ -3318,6 +3318,14 @@ int main(int argc, char** argv)
          dlclose(vklib);
          return 5;
@@ -1886,6 +2356,15 @@ index 0662bc5..43fed99 100644
      RendererSettings rs {};
      rs.ScaleFactor = opt.Scale;
      rs.Threaded = false;
+@@ -5598,7 +5606,7 @@ int main(int argc, char** argv)
+     // (VKRenderer::SetFrameShown(): the others compose no output and draw the
+     // 3D scene only when a shown or capturing frame needs it, see there), so the
+     // panels show the same frame on both screens as always while the emulation
+-    // runs every frame exactly as at full speed. The sound plays on in pieces at
++    // runs every frame exactly as at full speed. The sound plays on, faster, at
+     // its own pitch (AudioOut::SetFastForward(); MELONDS_NANO_FF_SOUND=0: it fades
+     // out and the samples are dropped, as before), the emulator makes room for
+     // the threads that bring the keys in (FastForwardSched.h),
 @@ -6050,11 +6058,20 @@ int main(int argc, char** argv)
          const int wantScale = std::clamp(MelonNano::Settings::GetInt(K::Scale, MelonNano::ScaleFit::kDefaultScale),
                                           MelonNano::ScaleFit::kMinScale, MelonNano::ScaleFit::kMaxScale);
@@ -1953,12 +2432,21 @@ index 0662bc5..43fed99 100644
              else if (h.Name == "shot")
              {
                  want.Shot = true;
-diff --git x/b/frontend/shaders/ScreenWingFS.glsl b/frontend/shaders/ScreenWingFS.glsl
+@@ -7741,7 +7769,7 @@ int main(int argc, char** argv)
+                 if (audioOn && ff.Sound)
+                 {
+                     const MelonNano::AudioOut::Stats as = audio.TakeStats();
+-                    printf(" | audio fill %d-%d, %llu underruns, %llu joints, %.0f %% skipped", as.FillMin, as.FillMax,
++                    printf(" | audio fill %d-%d, %llu underruns, %llu steps, %.0f %% passed over", as.FillMin, as.FillMax,
+                            (unsigned long long)as.Underruns, (unsigned long long)as.FfJoints,
+                            game > 0 ? 100.0 * as.FfDropped / (secs * audio.SampleRate() * game * P / 1e6) : 0.0);
+                 }
+diff --git a/frontend/shaders/ScreenWingFS.glsl b/frontend/shaders/ScreenWingFS.glsl
 new file mode 100644
-index 0000000..20aa8e2
+index 0000000..15b8d71
 --- /dev/null
 +++ b/frontend/shaders/ScreenWingFS.glsl
-@@ -0,0 +1,167 @@
+@@ -0,0 +1,187 @@
 +#version 450
 +#extension GL_GOOGLE_include_directive : require
 +
@@ -1977,7 +2465,8 @@ index 0000000..20aa8e2
 +    vec2 uDsX;          // DS pixel X range [x0, x1] covered by this wing
 +    ivec2 uWideInfo;    // x: ViewWidth (342), y: BG0 X offset
 +    ivec4 uBG3Info;     // x: BG3ScrollX, y: BG3ScrollY, z: wrapX | (wrapY << 16), w: BG3PalRow
-+    // x: bit 0 Has3D, bit 1 HasBG3, bit 2 BG3Indexed, bit 3 Blend3DToBG3, bit 4 uRows filled
++    // x: bit 0 Has3D, bit 1 HasBG3, bit 2 BG3Indexed, bit 3 Blend3DToBG3, bit 4 uRows filled,
++    //    bit 5 uObj filled, bits 16-31 the sprites' BLDCNT brightness (mode | EVY << 8)
 +    // y: 18-bit backdrop (r | g<<6 | b<<12)
 +    // z: BG0BrightMode | (BG0BrightEVY << 8)
 +    // w: BG3BrightMode | (BG3BrightEVY << 8) | (MasterBrightMode << 16) | (MasterBrightEVY << 24)
@@ -1992,6 +2481,9 @@ index 0000000..20aa8e2
 +layout(set = 0, binding = 3, std140) uniform WingRows
 +{
 +    uvec4 uRows[192];
++    // the battle's scenery sprites past the sides (VKRenderer::BuildWingObjs()): per side
++    // and row 64 margin columns of 16 bits (0 clear, else 0x8000 | BGR555), 8 to a uvec4
++    uvec4 uObj[2 * 192 * 8];
 +};
 +
 +layout(location = 0) in vec2 fTexcoord;
@@ -2086,6 +2578,22 @@ index 0000000..20aa8e2
 +        int bg3Mode = uFlags.w & 0xFF;
 +        int bg3Evy = (uFlags.w >> 8) & 0xFF;
 +        under = ApplyBldBright(under, bg3Mode, bg3Evy);
++    }
++
++    // the scenery sprites (platforms, the trainer): over BG3, under the 3D; on the text
++    // box's rows too, as they are (only the empty BG3 there is mirrored)
++    if ((flags & 32) != 0 && d >= 1 && d <= 64)
++    {
++        int c = d - 1;
++        uvec4 q = uObj[((right ? 192 : 0) + row) * 8 + (c >> 3)];
++        int k = (c >> 1) & 3;
++        uint w2 = (k == 0) ? q.x : (k == 1) ? q.y : (k == 2) ? q.z : q.w;
++        uint o = (w2 >> ((c & 1) * 16)) & 0xFFFFu;
++        if ((o & 0x8000u) != 0u)
++        {
++            under = ivec3(int(o & 0x1Fu), int((o >> 5) & 0x1Fu), int((o >> 10) & 0x1Fu)) << 1;
++            under = ApplyBldBright(under, (flags >> 16) & 0xFF, (flags >> 24) & 0xFF);
++        }
 +    }
 +
 +    ivec3 col = under;
