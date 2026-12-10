@@ -7,6 +7,10 @@ Patches for [melonds-nano](https://github.com/TheGammaSqueeze) (GammaOS's build 
 overworld 3D is drawn past the top screen's edges, so it fills a wide display instead
 of sitting in a 256 x 192 box. The game's own frame stays untouched in the middle.
 
+The EXPAND code comes from **PokeDaisy** by lidor30, an open-source (GPL-3.0) Pokémon
+player for Android handhelds. This repo only ports its widescreen feature into
+melonds-nano; it is not affiliated with PokeDaisy.
+
 ## What's here
 
 | File | What it is |
@@ -24,6 +28,13 @@ of sitting in a 256 x 192 box. The game's own frame stays untouched in the middl
 4. Run `.\deploy.ps1` (`-NoRestart` to push only, `-Revert` to go back to the stock binary).
 
 Not included: game ROMs, BIOS/firmware, the toolchain, or stock GammaOS binaries.
+
+## Credits
+
+- **PokeDaisy** by lidor30 (GPL-3.0): the `pokedaisy-*` files and the melonDS hooks in
+  the patch are taken from it, lightly adapted. Support the author:
+  https://buymeacoffee.com/lidor30g
+- [melonDS](https://github.com/melonDS-emu/melonDS) (GPL-3.0) and GammaOS's melonds-nano.
 
 ## License
 
