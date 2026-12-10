@@ -1,0 +1,8 @@
+# Local build toolchain (Android NDK, ninja) - multi-GB, download separately
+.toolchain/
+
+# Upstream melonds-nano source + build output - clone it from GammaOS instead
+melonds-nano/
+
+# Stock GammaOS binaries kept for local rollback - not ours to redistribute
+stock-backup/
