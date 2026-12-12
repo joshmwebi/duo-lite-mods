@@ -21,7 +21,7 @@ In a temporary git repo:
 1. Commit the stock 1.5.0 `GammaOS-1.5.0-sources/melonds-nano/` as the base.
 2. Branch `ours`: apply the patch with `git apply`, then commit.
 3. Branch `theirs` from the base: replace the tree with the new version's `melonds-nano/` from `C:\GammaOS\source\GammaOS-<new>-sources-*.zip`, then commit.
-4. Merge `theirs` into `ours` and resolve any conflicts. Our edits are in:
+4. Merge `theirs` into `ours` and resolve any conflicts. [`PATCH-NOTES.md`](PATCH-NOTES.md) maps every change, says which ones run with widescreen off, and lists the conflicts expected with 1.5.1 (it has its own seam fix). Our edits are in:
    - `core/src/GPU*_Vulkan.*` and its shaders
    - the `frontend/` presenter, settings and menu
    - the `src/GPU3D.*` part of `patches/0003-video.patch`

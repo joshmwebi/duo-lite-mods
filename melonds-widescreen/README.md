@@ -19,6 +19,7 @@ PokeDaisy's code. This repo is not affiliated with PokeDaisy.
 | `melonds-nano-widescreen.patch` | **The patch that runs on the device.** It applies against stock GammaOS 1.5.0 melonds-nano and adds:<br>- Widescreen 3D in the Vulkan renderer, with side "wings" on the 16:9 top panel<br>- PokeDaisy-style battle edges: HP boxes closed at the 4:3 edge, the scene continued beside the text box, and the platforms and trainer drawn past the edge while they slide in<br>- A 3D seam fix for the black dashes in Platinum's overworld, with an in-game toggle<br>- Fast-forward sound that plays on unbroken at normal pitch (time-stretched) instead of in choppy pieces |
 | `device/melonds-nano-patch.rc` | Boot hook installed on the device's `/odm`: runs the patched build at every boot |
 | `UPDATING.md` | How it's installed, and how to repatch after a GammaOS update |
+| `PATCH-NOTES.md` | Maintainer map of the patch: each change, how invasive it is, and expected 1.5.1 merge conflicts |
 | `pokedaisy-*` | PokeDaisy's original EXPAND sources, kept as the reference the battle-edge logic was ported from (not built) |
 | `deploy.ps1` | Builds the patched binary (ARMv8.0) and hot-swaps it onto a GammaOS device over `adb` |
 
