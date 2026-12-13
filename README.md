@@ -12,6 +12,8 @@ GammaOS updates. Each mod lives in its own folder with its own README.
 |---|---|
 | [`melonds-widescreen/`](melonds-widescreen/) | 16:9 widescreen for DS games in melonds-nano, with Pokémon-specific battle edges (after PokeDaisy), a 3D seam fix and time-stretched fast-forward sound. Start with its [README](melonds-widescreen/README.md); [UPDATING](melonds-widescreen/UPDATING.md) covers repatching after a GammaOS update. |
 
+**Quick reference:** [SHARING.md](SHARING.md) lists what is changed on the Duo, the settings and camera zoom values, and what is left to do before giving it to someone.
+
 ## Local-only folders (not in Git)
 
 These sit at the repo root on the PC and are shared by the mods:
