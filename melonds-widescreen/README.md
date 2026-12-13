@@ -16,9 +16,10 @@ PokeDaisy's code. This repo is not affiliated with PokeDaisy.
 
 | File | What it is |
 |---|---|
-| `melonds-nano-widescreen.patch` | **The patch that runs on the device.** It applies against stock GammaOS 1.5.0 melonds-nano and adds:<br>- Widescreen 3D in the Vulkan renderer, with side "wings" on the 16:9 top panel<br>- PokeDaisy-style battle edges: HP boxes closed at the 4:3 edge, the scene continued beside the text box, and the platforms and trainer drawn past the edge while they slide in<br>- A 3D seam fix for the black dashes in Platinum's overworld, with an in-game toggle<br>- Fast-forward sound that plays on unbroken at normal pitch (time-stretched) instead of in choppy pieces |
+| `melonds-nano-widescreen.patch` | **The patch that runs on the device.** It applies against stock GammaOS **1.5.1** melonds-nano (the 1.5.0 version is in git history) and adds:<br>- Widescreen 3D in the Vulkan renderer, with side "wings" on the 16:9 top panel<br>- PokeDaisy-style battle edges: HP boxes closed at the 4:3 edge, the scene continued beside the text box, and the platforms and trainer drawn past the edge while they slide in<br>- A 3D seam fix for the black dashes in Platinum's overworld, with an in-game toggle<br>- Fast-forward sound that plays on unbroken at normal pitch (time-stretched) instead of in choppy pieces<br>- The GPU held at 745 MHz or more while a game runs (Stock mode), so play stops dipping to 50 fps<br>- Two fixes for 1.5.1 bugs: loading a Pokémon state no longer hangs, and a state saved while the console slept no longer resumes to black screens |
 | `device/melonds-nano-patch.rc` | Boot hook installed on the device's `/odm`: runs the patched build at every boot |
 | `UPDATING.md` | How it's installed, and how to repatch after a GammaOS update |
+| `PATCH-NOTES.md` | Maintainer map of the patch: each change, how invasive it is, and what the 1.5.1 merge found |
 | `pokedaisy-*` | PokeDaisy's original EXPAND sources, kept as the reference the battle-edge logic was ported from (not built) |
 | `deploy.ps1` | Builds the patched binary (ARMv8.0) and hot-swaps it onto a GammaOS device over `adb` |
 
@@ -26,7 +27,7 @@ PokeDaisy's code. This repo is not affiliated with PokeDaisy.
 
 The local trees live at the **repo root**, not in this folder.
 
-1. Unpack stock GammaOS 1.5.0 `melonds-nano/` (from the GammaOS source zip) into the repo root's `melonds-nano/`.
+1. Unpack stock GammaOS 1.5.1 `melonds-nano/` (from the GammaOS source zip) into the repo root's `melonds-nano/`.
 2. From inside it, run `git apply ../melonds-widescreen/melonds-nano-widescreen.patch`.
 3. Put the Android NDK r27c, CMake and `ninja.exe` in the repo root's `.toolchain/`. See `UPDATING.md` for the build settings.
 4. Run `.\melonds-widescreen\deploy.ps1` (`-NoRestart` to push only, `-Revert` to go back to the stock binary).
