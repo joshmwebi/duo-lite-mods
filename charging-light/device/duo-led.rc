@@ -1,0 +1,13 @@
+# Duo Lite charging light helper (duo-lite-mods on Josh's PC).
+# Runs /data/adb/duo-led/duo-led.sh after boot. If that file is missing, the shell exits and
+# nothing else happens (oneshot: init doesn't retry). The script can be changed or removed
+# in /data without touching this partition again.
+service duo_led /system/bin/sh /data/adb/duo-led/duo-led.sh
+    user root
+    group root system
+    priority 10
+    disabled
+    oneshot
+
+on property:sys.boot_completed=1
+    start duo_led

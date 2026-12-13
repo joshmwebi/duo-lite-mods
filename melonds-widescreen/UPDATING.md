@@ -65,7 +65,7 @@ The 1.5.1 OTA flashed only `system` and `vendor`, so the hook survived and these
 
 1. Back up the device's new `odm`: `dd if=/dev/block/mapper/odm_a`.
 2. Make a copy and loop-mount it read-write on the device (`mount -t ext4 -o loop,rw`).
-3. Add `etc/init/melonds-nano-patch.rc`: mode 0644, owner root, label `u:object_r:vendor_configs_file:s0`. Label the `etc/init` directory the same way.
+3. Add `etc/init/melonds-nano-patch.rc`: mode 0644, owner root, label `u:object_r:vendor_configs_file:s0`. Label the `etc/init` directory the same way. Add [`duo-led.rc`](../charging-light/device/duo-led.rc) for the charging light the same way.
 4. Unmount and run `e2fsck -fn` on the copy.
 5. Flash it from fastbootd: `adb reboot fastboot`, then `fastboot flash odm <img>`, then `fastboot reboot`.
 
