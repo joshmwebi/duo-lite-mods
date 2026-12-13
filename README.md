@@ -11,7 +11,7 @@ GammaOS updates. Each mod lives in its own folder with its own README.
 | Folder | What it does |
 |---|---|
 | [`melonds-widescreen/`](melonds-widescreen/) | 16:9 widescreen for DS games in melonds-nano, with Pokémon-specific battle edges (after PokeDaisy), a 3D seam fix and time-stretched fast-forward sound. Start with its [README](melonds-widescreen/README.md); [UPDATING](melonds-widescreen/UPDATING.md) covers repatching after a GammaOS update. |
-| [`charging-light/`](charging-light/) | Turns the bottom light off from 80% while charging and clears it when it sticks on white. |
+| [`charging-light/`](charging-light/) | Stops charging at 80% (with a switch in the in-game menu), turns the bottom light off from 80% and clears it when it sticks on white. |
 
 **Quick reference:** [SHARING.md](SHARING.md) lists what is changed on the Duo, the settings and camera zoom values, and what is left to do before giving it to someone.
 
