@@ -1,3 +1,228 @@
+diff --git a/common/src/NanoSliderHud.h b/common/src/NanoSliderHud.h
+new file mode 100644
+index 0000000..f5ca32a
+--- /dev/null
++++ b/common/src/NanoSliderHud.h
+@@ -0,0 +1,219 @@
++/*
++ * Copyright (C) 2026 GammaOS
++ *
++ * NanoSliderHud: the single source of truth for the in-app volume /
++ * brightness slider HUD, so gammaos-nano (the PS3 XMB home) and
++ * drastic-nano (the in-game overlay) render the exact same thing.
++ *
++ * The spec is the GammaOS "normal apps" slider that PhoneWindowManager
++ * shows in nano mode (showNanoVolumeIndicator / showNanoBrightnessIndicator):
++ * a flat 80%-black panel, top-centre, holding a white icon (speaker for
++ * volume, sun for brightness), a thin white progress bar on a 25%-white
++ * track, and a white "NN%" label. Auto-dismiss timing (~1.5s) is owned by
++ * the caller.
++ *
++ * Both nano renderers expose the same three primitives (a filled rect, a
++ * scaled text draw, and a text measure), so this header is templated over a
++ * tiny Backend so the layout math, colours and icon geometry live in one
++ * place. The icons are drawn procedurally (no PNG/vector assets) and the
++ * whole thing is scaled off the viewport so it adapts to any panel size or
++ * orientation, exactly like the WindowManager overlay scales off density.
++ *
++ * Backend concept (caller supplies a thin adapter):
++ *   void  rect(float x, float y, float w, float h,
++ *              float r, float g, float b, float a);   // top-left origin
++ *   void  text(const char* s, float x, float y, float pxH,
++ *              float r, float g, float b, float a);   // top-left of row
++ *   float measure(const char* s, float pxH);          // advance width, px
++ */
++
++#pragma once
++
++#include <cmath>
++#include <cstdio>
++
++namespace nano_slider {
++
++enum Kind { kVolume = 0, kBrightness = 1 };
++
++// All sizes are in "design units" multiplied by the viewport scale below.
++// They mirror the dp values of the WindowManager overlay's layout.
++struct Spec {
++    // Panel
++    static constexpr float kPadH      = 16.0f;  // panel horizontal padding
++    static constexpr float kPadV      = 11.0f;  // panel vertical padding
++    static constexpr float kTopMargin = 18.0f;  // gap from the top edge
++    static constexpr float kStackGap  = 10.0f;  // gap between stacked panels
++    // Content
++    static constexpr float kIcon      = 26.0f;  // icon box (square)
++    static constexpr float kIconGap   = 10.0f;  // icon -> bar gap
++    static constexpr float kBarW      = 230.0f; // progress bar width
++    static constexpr float kBarH      = 10.0f;  // progress bar height
++    static constexpr float kBarGap    = 14.0f;  // bar -> label gap
++    static constexpr float kText      = 20.0f;  // label pixel height
++};
++
++// Viewport scale: adaptive, matched to the existing nano HUD basis so the
++// on-device size is familiar across panels (640x480 .. 1080p, any orientation).
++inline float scaleFor(float vw, float vh) {
++    float s = fminf(vw / 1080.0f, vh / 720.0f);
++    if (s < 0.5f) s = 0.5f;
++    if (s > 4.0f) s = 4.0f;
++    return s;
++}
++
++// Panel height in pixels (content height + vertical padding). Constant for a
++// given scale, so callers can stack volume/brightness deterministically.
++inline float panelHeight(float vw, float vh) {
++    const float s = scaleFor(vw, vh);
++    return Spec::kIcon * s + Spec::kPadV * 2.0f * s;
++}
++
++// ---------------------------------------------------------------------------
++// Procedural icons. Drawn white into the box [ix, iy, isz, isz] via be.rect.
++// Geometry is transcribed from the WindowManager drawables: ic_audio_vol
++// (48x48 speaker) and ic_gammaos_brightness (24x24 sun).
++// ---------------------------------------------------------------------------
++
++template <class Backend>
++inline void drawSpeaker(Backend& be, float ix, float iy, float isz) {
++    const float u = isz / 48.0f;   // viewport-unit -> pixels
++    auto R = [&](float vx, float vy, float vw, float vh) {
++        if (vw <= 0.0f || vh <= 0.0f) return;
++        be.rect(ix + vx * u, iy + vy * u, vw * u, vh * u, 1.f, 1.f, 1.f, 1.f);
++    };
++
++    // Body + cone: polygon (6,18)-(6,30)-(14,30)-(24,40)-(24,8)-(14,18).
++    // Right edge is x=24 throughout; the left edge is the cone diagonals on
++    // top/bottom and the box edge (x=6) in the middle. Scanline over y.
++    {
++        const int rows = (int)fmaxf(6.0f, roundf(32.0f * u));
++        const float step = 32.0f / (float)rows;   // viewport units per row
++        for (int k = 0; k < rows; ++k) {
++            float vyTop = 8.0f + k * step;
++            float vyMid = vyTop + step * 0.5f;
++            float left;
++            if (vyMid < 18.0f)      left = 32.0f - vyMid;   // top cone diagonal
++            else if (vyMid <= 30.0f) left = 6.0f;           // box span
++            else                    left = vyMid - 16.0f;   // bottom cone diagonal
++            R(left, vyTop, 24.0f - left, step);
++        }
++    }
++
++    // Two sound-wave arcs to the right of the cone, as right-half annuli
++    // centred on the cone mouth (14,24). Inner wave R 11..14, outer R 21..24.
++    auto arc = [&](float rIn, float rOut, float yReach) {
++        const int rows = (int)fmaxf(6.0f, roundf(2.0f * yReach * u));
++        const float step = (2.0f * yReach) / (float)rows;
++        for (int k = 0; k < rows; ++k) {
++            float vyTop = (24.0f - yReach) + k * step;
++            float dy = (vyTop + step * 0.5f) - 24.0f;
++            float oo = rOut * rOut - dy * dy;
++            if (oo <= 0.0f) continue;
++            float outer = 14.0f + sqrtf(oo);
++            float ii = rIn * rIn - dy * dy;
++            float inner = (ii > 0.0f) ? (14.0f + sqrtf(ii)) : 25.0f;
++            if (inner < 25.0f) inner = 25.0f;   // keep clear of the cone (x=24)
++            R(inner, vyTop, outer - inner, step);
++        }
++    };
++    arc(11.0f, 14.0f, 9.0f);    // inner (short) wave
++    arc(21.0f, 24.0f, 18.0f);   // outer (long) wave
++}
++
++template <class Backend>
++inline void drawSun(Backend& be, float ix, float iy, float isz) {
++    const float u = isz / 24.0f;
++    auto R = [&](float vx, float vy, float vw, float vh) {
++        if (vw <= 0.0f || vh <= 0.0f) return;
++        be.rect(ix + vx * u, iy + vy * u, vw * u, vh * u, 1.f, 1.f, 1.f, 1.f);
++    };
++
++    // Centre ring: outer radius 5, inner radius 3, centre (12,12). Scanline as
++    // an annulus so the middle stays hollow like the drawable.
++    {
++        const int rows = (int)fmaxf(4.0f, roundf(10.0f * u));
++        const float step = 10.0f / (float)rows;
++        for (int k = 0; k < rows; ++k) {
++            float vyTop = 7.0f + k * step;
++            float dy = (vyTop + step * 0.5f) - 12.0f;
++            float oo = 25.0f - dy * dy;
++            if (oo <= 0.0f) continue;
++            float outer = sqrtf(oo);
++            float ii = 9.0f - dy * dy;
++            if (ii > 0.0f) {
++                float inner = sqrtf(ii);
++                R(12.0f - outer, vyTop, outer - inner, step);   // left span
++                R(12.0f + inner, vyTop, outer - inner, step);   // right span
++            } else {
++                R(12.0f - outer, vyTop, 2.0f * outer, step);    // solid row
++            }
++        }
++    }
++
++    // Four orthogonal rays (2x3 / 3x2 nubs from the drawable).
++    R(11.0f, 1.0f, 2.0f, 3.0f);    // top
++    R(11.0f, 20.0f, 2.0f, 3.0f);   // bottom
++    R(1.0f, 11.0f, 3.0f, 2.0f);    // left
++    R(20.0f, 11.0f, 3.0f, 2.0f);   // right
++    // Four diagonal ray tips (small squares centred at the 45-degree points).
++    R(3.5f, 3.5f, 3.0f, 3.0f);     // NW
++    R(17.5f, 3.5f, 3.0f, 3.0f);    // NE
++    R(3.5f, 17.5f, 3.0f, 3.0f);    // SW
++    R(17.5f, 17.5f, 3.0f, 3.0f);   // SE
++}
++
++// ---------------------------------------------------------------------------
++// The slider itself. slot 0 = top panel, slot 1 = stacked below it. pct is
++// clamped to 0..100. Returns the panel height in pixels.
++// ---------------------------------------------------------------------------
++
++template <class Backend>
++inline float draw(Backend& be, float vw, float vh, Kind kind, int pct, int slot) {
++    if (pct < 0) pct = 0;
++    if (pct > 100) pct = 100;
++    const float s = scaleFor(vw, vh);
++
++    const float padH = Spec::kPadH * s;
++    const float padV = Spec::kPadV * s;
++    const float icon = Spec::kIcon * s;
++    const float iconGap = Spec::kIconGap * s;
++    const float barW = Spec::kBarW * s;
++    const float barH = Spec::kBarH * s;
++    const float barGap = Spec::kBarGap * s;
++    const float textPx = Spec::kText * s;
++
++    char pctStr[8];
++    snprintf(pctStr, sizeof(pctStr), "%d%%", pct);
++    const float textW = be.measure(pctStr, textPx);
++
++    const float contentH = icon;                         // tallest element
++    const float bgH = contentH + padV * 2.0f;
++    const float bgW = padH * 2.0f + icon + iconGap + barW + barGap + textW;
++    const float bgX = (vw - bgW) * 0.5f;
++    const float bgY = Spec::kTopMargin * s + slot * (bgH + Spec::kStackGap * s);
++
++    // Panel: flat 80% black, no rounding (matches setBackgroundColor 0xCC000000).
++    be.rect(bgX, bgY, bgW, bgH, 0.f, 0.f, 0.f, 0.8f);
++
++    // Icon, vertically centred.
++    const float iconX = bgX + padH;
++    const float iconY = bgY + (bgH - icon) * 0.5f;
++    if (kind == kVolume) drawSpeaker(be, iconX, iconY, icon);
++    else                 drawSun(be, iconX, iconY, icon);
++
++    // Progress bar: 25%-white track + white fill, vertically centred.
++    const float barX = iconX + icon + iconGap;
++    const float barY = bgY + (bgH - barH) * 0.5f;
++    be.rect(barX, barY, barW, barH, 1.f, 1.f, 1.f, 0.25f);
++    be.rect(barX, barY, barW * (float)pct / 100.0f, barH, 1.f, 1.f, 1.f, 1.f);
++
++    // Label, vertically centred.
++    const float textX = barX + barW + barGap;
++    const float textY = bgY + (bgH - textPx) * 0.5f;
++    be.text(pctStr, textX, textY, textPx, 1.f, 1.f, 1.f, 1.f);
++
++    return bgH;
++}
++
++} // namespace nano_slider
 diff --git a/core/src/GPU2D_Vulkan.cpp b/core/src/GPU2D_Vulkan.cpp
 index 407a07b..e4c8edd 100644
 --- a/core/src/GPU2D_Vulkan.cpp
@@ -12,7 +237,7 @@ index 407a07b..e4c8edd 100644
              cfg.Clamp = 1;
  
 diff --git a/core/src/GPU3D_Vulkan.cpp b/core/src/GPU3D_Vulkan.cpp
-index a0017ba..23094e9 100644
+index 01df76c..4479d48 100644
 --- a/core/src/GPU3D_Vulkan.cpp
 +++ b/core/src/GPU3D_Vulkan.cpp
 @@ -436,7 +436,7 @@ bool VKRenderer3D::EnsureWDepth(bool ahead)
@@ -33,7 +258,7 @@ index a0017ba..23094e9 100644
          desc.Height = 192 * DynScaleOfSet(k);
          if (!Parent.Sched.CreateImage(set.DepthW, desc))
              Log(LogLevel::Error, "VKRenderer3D: could not create the %dx W-buffer depth buffer\n", DynScaleOfSet(k));
-@@ -1305,6 +1305,16 @@ void VKRenderer3D::SetScaleFactor(int scale)
+@@ -1307,6 +1307,16 @@ void VKRenderer3D::SetScaleFactor(int scale)
  }
  
  
@@ -50,7 +275,7 @@ index a0017ba..23094e9 100644
  void VKRenderer3D::SetRenderSettings(int scale, bool betterpolygons)
  {
      DropSpeculation();
-@@ -1313,15 +1323,17 @@ void VKRenderer3D::SetRenderSettings(int scale, bool betterpolygons)
+@@ -1315,15 +1325,17 @@ void VKRenderer3D::SetRenderSettings(int scale, bool betterpolygons)
      // (a new held scale sets the scale up again, see SetHeldScale())
      const bool held = HeldChanged;
      HeldChanged = false;
@@ -71,7 +296,7 @@ index a0017ba..23094e9 100644
          return;
  
      ScreenW = neww;
-@@ -2394,7 +2406,7 @@ void VKRenderer3D::BuildAt(int scale)
+@@ -2396,7 +2408,7 @@ void VKRenderer3D::BuildAt(int scale)
          std::swap(Kept[1], set->Kept[1]);
      }
      ScaleFactor = scale;
@@ -80,7 +305,7 @@ index a0017ba..23094e9 100644
      ScreenH = 192 * ScaleFactor;
  }
  
-@@ -2614,8 +2626,8 @@ void VKRenderer3D::SetupPolygon(VKRenderer3D::RendererPolygon* rp, Polygon* poly
+@@ -2617,8 +2629,8 @@ void VKRenderer3D::SetupPolygon(VKRenderer3D::RendererPolygon* rp, Polygon* poly
  
  // (alpha24: the polygon alpha in bits 24-28, texsize: the texture width and
  // height words, both the same for every vertex of a polygon)
@@ -91,7 +316,7 @@ index a0017ba..23094e9 100644
  {
      u32 z = poly->FinalZ[vid];
      u32 w = poly->FinalW[vid];
-@@ -2629,8 +2641,31 @@ void VKRenderer3D::SetupPolygon(VKRenderer3D::RendererPolygon* rp, Polygon* poly
+@@ -2632,8 +2644,31 @@ void VKRenderer3D::SetupPolygon(VKRenderer3D::RendererPolygon* rp, Polygon* poly
          z >>= zshift;
      }
  
@@ -125,7 +350,7 @@ index a0017ba..23094e9 100644
      {
          x = vtx->FinalPosition[0] * ScaleFactor;
          y = vtx->FinalPosition[1] * ScaleFactor;
-@@ -2645,22 +2680,80 @@ void VKRenderer3D::SetupPolygon(VKRenderer3D::RendererPolygon* rp, Polygon* poly
+@@ -2648,22 +2683,80 @@ void VKRenderer3D::SetupPolygon(VKRenderer3D::RendererPolygon* rp, Polygon* poly
          x = vtx->FinalPosition[0];
          y = vtx->FinalPosition[1];
      }
@@ -220,7 +445,7 @@ index a0017ba..23094e9 100644
  }
  
  // the texel ranges of one texture axis that coordinates lo..hi (in texels,
-@@ -2748,8 +2841,12 @@ enum : u8
+@@ -2751,8 +2844,12 @@ enum : u8
      Shape_Fan,          // triangles around the first vertex
      Shape_CentreFan,    // triangles around a centre vertex written first
      Shape_Rings,        // the polygon, rings of vertices inside it and a centre (BuildRings())
@@ -233,7 +458,7 @@ index a0017ba..23094e9 100644
  // Sets up one polygon into rp and writes its vertices at c.Vtx; returns the
  // shape and, through nout, how many vertices of a line were written
  static inline void PrefetchPolygon(const Polygon* poly);
-@@ -2888,7 +2985,7 @@ bool VKRenderer3D::ResolveTextures(const int captureinfo[16], bool cachedonly, P
+@@ -2891,7 +2988,7 @@ bool VKRenderer3D::ResolveTextures(const int captureinfo[16], bool cachedonly, P
  template<typename F> void VKRenderer3D::MarkGridPolygons(u32 n, F at)
  {
      GridAny = false;
@@ -242,7 +467,7 @@ index a0017ba..23094e9 100644
          return;
  
      auto isFlat = [](const Polygon* poly)
-@@ -3337,7 +3434,12 @@ bool VKRenderer3D::BuildRings(const Polygon* poly, u32 vtxattr, const u8* outlin
+@@ -3870,7 +3967,12 @@ bool VKRenderer3D::BuildRings(const Polygon* poly, u32 vtxattr, const u8* outlin
      {
          const Vertex* vtx = poly->Vertices[j];
          // the positions SetupVertex() gives the vertices
@@ -256,11 +481,11 @@ index a0017ba..23094e9 100644
          {
              vx[j] = vtx->FinalPosition[0] * ScaleFactor;
              vy[j] = vtx->FinalPosition[1] * ScaleFactor;
-@@ -3638,6 +3740,35 @@ u8 VKRenderer3D::BuildPolygon(Polygon* poly, RendererPolygon* rp, BuildCursor& c
+@@ -4171,6 +4273,38 @@ u8 VKRenderer3D::BuildPolygon(Polygon* poly, RendererPolygon* rp, BuildCursor& c
          VtxDSGrid = (GridPolys[pi >> 6] >> (pi & 63)) & 1;
      }
  
-+    // the seam fix (SetSeamFix()): opaque polygons with a repeating texture, not the ones on
++    // the seam fix (SetSeamFix()): opaque polygons with a repeating or solid texture, not the ones on
 +    // the DS grid (2D layout pieces, which meet exactly). The polygon is drawn as it is, then
 +    // a copy grown by the fix with its depth pushed back (kSeamFillAttr): every surface there
 +    // is in front of the copy, so it only shows in the gaps between meshes, where nothing was
@@ -269,8 +494,11 @@ index a0017ba..23094e9 100644
 +    // the buffers have (BuildCursor), plain when there is none left.
 +    u32 covX[10] {}, covY[10] {};
 +    const u32 nv = poly->NumVertices;
++    // (a clamped texture counts too when it has no see-through texel: Jubilife's road tiles, which
++    // meet in T-junctions. One with holes is a sprite or a cut-out, whose outline would grow.)
++    const bool covSolid = cachetex && texalpha == TexcacheVulkanLoader::AlphaFull;
 +    const bool useCov = SeamFixPx > 0.0f && poly->Type != 1 && !VtxDSGrid && !poly->IsShadowMask && !poly->IsShadow &&
-+                        !poly->Translucent && alpha == 31 && (poly->TexParam & (3u << 16)) && ((poly->TexParam >> 26) & 7) &&
++                        !poly->Translucent && alpha == 31 && ((poly->TexParam & (3u << 16)) || covSolid) && ((poly->TexParam >> 26) & 7) &&
 +                        nv >= 3 && c.SpareVtx >= (s32)nv && c.SpareIdx >= 3 * (s32)(nv - 2) &&
 +                        (nv == 3 || !BetterPolygons);
 +    if (useCov)
@@ -292,7 +520,7 @@ index a0017ba..23094e9 100644
      // assemble vertices
      if (poly->Type == 1) // line
      {
-@@ -3672,6 +3803,11 @@ u8 VKRenderer3D::BuildPolygon(Polygon* poly, RendererPolygon* rp, BuildCursor& c
+@@ -4205,6 +4339,11 @@ u8 VKRenderer3D::BuildPolygon(Polygon* poly, RendererPolygon* rp, BuildCursor& c
          for (int j = 0; j < 3; j++)
              vptr = SetupVertex(poly, j, poly->Vertices[j], vtxattr | outline[j], curtexlayer, alpha24, texsize, vptr);
          c.NumVtx += 3;
@@ -304,7 +532,7 @@ index a0017ba..23094e9 100644
      }
      else if (!BetterPolygons) // quad, pentagon, etc: regular triangle-splitting
      {
-@@ -3700,6 +3836,11 @@ u8 VKRenderer3D::BuildPolygon(Polygon* poly, RendererPolygon* rp, BuildCursor& c
+@@ -4233,6 +4372,11 @@ u8 VKRenderer3D::BuildPolygon(Polygon* poly, RendererPolygon* rp, BuildCursor& c
              for (u32 j = 0; j < poly->NumVertices; j++)
                  vptr = SetupVertex(poly, j, poly->Vertices[j], vtxattr | outline[j], curtexlayer, alpha24, texsize, vptr);
              c.NumVtx += poly->NumVertices;
@@ -316,7 +544,7 @@ index a0017ba..23094e9 100644
          }
      }
      else
-@@ -3830,6 +3971,19 @@ void VKRenderer3D::BuildIndices(RendererPolygon* rp, u8 shape, u32 first, u32 no
+@@ -4375,6 +4519,19 @@ void VKRenderer3D::BuildIndices(RendererPolygon* rp, u8 shape, u32 first, u32 no
              IndexBuffer[iidx++] = first + j;
          }
          break;
@@ -336,7 +564,7 @@ index a0017ba..23094e9 100644
      case Shape_CentreFan:
          // vertex j of the polygon is first + 1 + j
          for (u32 j = 1; j < numvertices; j++)
-@@ -4117,7 +4271,7 @@ bool VKRenderer3D::BuildPolygonsInBank(Polygon* bank)
+@@ -4698,7 +4855,7 @@ bool VKRenderer3D::BuildPolygonsInBank(Polygon* bank)
          if (firsttrans < 0 && rp->Translucent)
              firsttrans = npolys;
          const u32 n = BuiltCount[i];
@@ -344,8 +572,8 @@ index a0017ba..23094e9 100644
 +        const u32 count = (shape == Shape_Line || shape == Shape_Rings || shape == Shape_FanDup) ? BuiltOut[i] :
                            (shape == Shape_CentreFan) ? n + 1 : n;
          memcpy(&VertexBuffer[sortedpos * 7], &BankVertices[BuiltFirst[i] * 7], count * 7 * 4);
-         if (shape != Shape_Line)
-@@ -4404,7 +4558,7 @@ void VKRenderer3D::BeginMainPass(bool clear, const VkClearValue* values)
+         // (with the vertices of its slivers, which follow its own)
+@@ -4994,7 +5151,7 @@ void VKRenderer3D::BeginMainPass(bool clear, const VkClearValue* values)
  void VKRenderer3D::SetFogTiles()
  {
      memset(ShaderConfig.uFogTiles, 0, sizeof(ShaderConfig.uFogTiles));
@@ -354,7 +582,7 @@ index a0017ba..23094e9 100644
                 !(GPU3D.RenderClearAttr1 & (1<<15)) && !NoFogMask;
      if (!FogTiles)
          return;
-@@ -5777,11 +5931,11 @@ void VKRenderer3D::RenderSceneChunk(int y, int h)
+@@ -6370,11 +6527,11 @@ void VKRenderer3D::RenderSceneChunk(int y, int h)
          OutlineScene = 1;
          const VtxBox& b = PolyBox[i];
          const int x0 = std::max((int)b.X0 / ds - 1, 0), y0 = std::max((int)b.Y0 / ds - 1, 0);
@@ -368,7 +596,7 @@ index a0017ba..23094e9 100644
          {
              NumOutlineRects = -1;
              continue;
-@@ -6022,7 +6176,7 @@ void VKRenderer3D::RenderFogEdge()
+@@ -6615,7 +6772,7 @@ void VKRenderer3D::RenderFogEdge()
          };
          u32 dynoffset = (u32)ShaderConfigOffset;
  
@@ -377,7 +605,7 @@ index a0017ba..23094e9 100644
          // With antialiasing a marked pixel over a polygon is mixed with the
          // colour behind it: the block pass keeps each DS pixel's colour
          // beside its ID (EdgeBlockMixTex, see EdgeMix)
-@@ -12254,7 +12408,7 @@ void VKRenderer3D::TrimPolygons()
+@@ -12847,7 +13004,7 @@ void VKRenderer3D::TrimPolygons()
  {
      TrimAny = false;
      TrimScene++;
@@ -386,7 +614,7 @@ index a0017ba..23094e9 100644
          return;
      memset(TrimMark, 0, NumFinalPolys);
      timespec ts0 {};
-@@ -12508,6 +12662,7 @@ void VKRenderer3D::RecordScene()
+@@ -13101,6 +13258,7 @@ void VKRenderer3D::RecordScene()
          pc.uClearBitmapOffset[0] = bitmapoffset[0];
          pc.uClearBitmapOffset[1] = bitmapoffset[1];
          pc.uOpaquePolyID = polyid;
@@ -394,7 +622,7 @@ index a0017ba..23094e9 100644
          cmd.PushConstants(ClearBitmapLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                             0, sizeof(pc), &pc);
  
-@@ -12706,7 +12861,7 @@ int VKRenderer3D::CompareKept(const KeptFrame& k)
+@@ -13299,7 +13457,7 @@ int VKRenderer3D::CompareKept(const KeptFrame& k)
      // textures written since the kept frame: by layer below (see NoReuseTex)
      const bool texmoved = TexLoader.ChangeCount() != k.TexChanges;
      CompareTexMoved = texmoved;
@@ -403,7 +631,7 @@ index a0017ba..23094e9 100644
      {
          ReuseCount.Textures++;
          return -1;
-@@ -12756,7 +12911,7 @@ int VKRenderer3D::CompareKept(const KeptFrame& k)
+@@ -13349,7 +13507,7 @@ int VKRenderer3D::CompareKept(const KeptFrame& k)
              continue;
          }
          // (many changed polygons: a moving view, drawn whole)
@@ -412,7 +640,7 @@ index a0017ba..23094e9 100644
          {
              ReuseCount.Geometry++;
              return -1;
-@@ -13195,7 +13350,7 @@ bool VKRenderer3D::PlanCompare(bool spec, bool clearbitmap)
+@@ -13788,7 +13946,7 @@ bool VKRenderer3D::PlanCompare(bool spec, bool clearbitmap)
      // serve)
      const int limit = 64 * 48 * 3 / 4;
      const auto usable = [limit](int t) { return t >= 0 && t <= limit; };
@@ -421,7 +649,7 @@ index a0017ba..23094e9 100644
      {
          u32 pauseleft = 0;
          if (MovedPause)
-@@ -13315,7 +13470,7 @@ int VKRenderer3D::PlanDecide(bool clearbitmap)
+@@ -13908,7 +14066,7 @@ int VKRenderer3D::PlanDecide(bool clearbitmap)
      CrossRowsValid = t0 > 0;
      const auto crossRows = [this]()
      {
@@ -431,7 +659,7 @@ index a0017ba..23094e9 100644
          u64 rows[48];
          memcpy(rows, DirtyRows, sizeof(rows));
 diff --git a/core/src/GPU3D_Vulkan.h b/core/src/GPU3D_Vulkan.h
-index f84e175..e84aa30 100644
+index 5360d8e..5a383ec 100644
 --- a/core/src/GPU3D_Vulkan.h
 +++ b/core/src/GPU3D_Vulkan.h
 @@ -90,9 +90,19 @@ public:
@@ -454,7 +682,7 @@ index f84e175..e84aa30 100644
  
      void RenderFrame() override;
      u32* GetLine(int line) override;
-@@ -333,6 +343,11 @@ private:
+@@ -341,6 +351,11 @@ private:
      void UseRenderShader(bool wbuffer);
      void SetupPolygon(RendererPolygon* rp, Polygon* polygon) const;
      u32* SetupVertex(const Polygon* poly, int vid, const Vertex* vtx, u32 vtxattr, u32 texlayer, u32 alpha24, u32 texsize, u32* vptr) const;
@@ -466,7 +694,7 @@ index f84e175..e84aa30 100644
      // the polygon being assembled lies parallel to the screen (one W for
      // every vertex): its vertices go on the DS pixel grid (see SetupVertex)
      bool VtxDSGrid = false;
-@@ -641,7 +656,7 @@ private:
+@@ -709,7 +724,7 @@ private:
      {
          float uClearBitmapOffset[2];
          u32 uOpaquePolyID;
@@ -475,7 +703,7 @@ index f84e175..e84aa30 100644
      };
      struct RenderPC
      {
-@@ -678,6 +693,9 @@ private:
+@@ -746,6 +761,9 @@ private:
      VkDeviceSize VertexOffset = 0, IndexOffset = 0;
  
      int ScaleFactor {};
@@ -486,10 +714,10 @@ index f84e175..e84aa30 100644
      int ScreenW {}, ScreenH {};
  
 diff --git a/core/src/GPU_Vulkan.cpp b/core/src/GPU_Vulkan.cpp
-index 219531f..92e74fe 100644
+index 7ecc4ac..c81b6dd 100644
 --- a/core/src/GPU_Vulkan.cpp
 +++ b/core/src/GPU_Vulkan.cpp
-@@ -998,6 +998,518 @@ void VKRenderer::SetSceneScale(int scale)
+@@ -1052,6 +1052,518 @@ void VKRenderer::SetSceneScale(int scale)
      static_cast<VKRenderer3D*>(Rend3D.get())->SetHeldScale(scale);
  }
  
@@ -1008,7 +1236,7 @@ index 219531f..92e74fe 100644
  u64 VKRenderer::CutDowns() const
  {
      return static_cast<const VKRenderer3D*>(Rend3D.get())->CutDowns();
-@@ -3145,7 +3657,7 @@ void VKRenderer::ComposeFused(int l0, int l1, bool last)
+@@ -3260,7 +3772,7 @@ void VKRenderer::ComposeFused(int l0, int l1, bool last)
          // (a 3D layer drawn at the lower scale: nearest, or linear with
          // MELONDS_VK_DYNRES_FILTER=1)
          VkSampler smp3d = border3d ? border : repeat;
@@ -1017,7 +1245,7 @@ index 219531f..92e74fe 100644
              smp3d = border3d ? GetSampler(VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER, false, true)
                               : GetSampler(VK_SAMPLER_ADDRESS_MODE_REPEAT, VK_SAMPLER_ADDRESS_MODE_REPEAT, false, true);
          const VkSampler samplers[12] = {edge, edge, smp3d, border, repeat, repeat, edge, edge, repeat, edge, edge, repeat};
-@@ -3944,6 +4456,11 @@ void VKRenderer::DoCapture(int ystart, int yend, bool last, CapturePart part)
+@@ -4121,6 +4633,11 @@ void VKRenderer::DoCapture(int ystart, int yend, bool last, CapturePart part)
      CaptureConfig.uInvCaptureSize[1] = 1.f / (float)dstheight;
  
      CaptureConfig.uSrcALayer = srcA;
@@ -1030,10 +1258,10 @@ index 219531f..92e74fe 100644
      if (srcB == 0)
          CaptureConfig.uSrcBOffset = 64 * srcBoffset;
 diff --git a/core/src/GPU_Vulkan.h b/core/src/GPU_Vulkan.h
-index d660372..71f0862 100644
+index 3445d58..4c2bcfc 100644
 --- a/core/src/GPU_Vulkan.h
 +++ b/core/src/GPU_Vulkan.h
-@@ -128,6 +128,46 @@ public:
+@@ -145,6 +145,46 @@ public:
      // A frame that ran no VBlank leaves this as the previous frame left it
      bool OutputValid() const { return FPOutputValid[OutputIndex()]; }
      int GetScaleFactor() const { return ScaleFactor; }
@@ -1080,7 +1308,7 @@ index d660372..71f0862 100644
      // The 3D scene at a scale of its own under the renderer's (a frontend
      // whose panels show the renderer's scale 1:1 composes the screens at
      // that scale, effect and all, while the player asked for a lower 3D
-@@ -597,7 +637,9 @@ private:
+@@ -616,7 +656,9 @@ private:
          u32 uBlendFactors[2];
          float uSrcAOffset[192];
          float uSrcBColorFactor;
@@ -1091,7 +1319,7 @@ index d660372..71f0862 100644
      } CaptureConfig {};
  
      // images
-@@ -874,6 +916,15 @@ private:
+@@ -893,6 +935,15 @@ private:
  
      u32 DispCntA {}, DispCntB {};
      u16 MasterBrightnessA {}, MasterBrightnessB {};
@@ -1551,7 +1779,7 @@ index 6fe9e15..caf7dd0 100644
      bool ReBase = false;                  // the next Feed takes ReadPos as its start (after a jump)
      std::atomic<bool> FfQuiet {false};    // the callback leaves the cue out
 diff --git a/frontend/CMakeLists.txt b/frontend/CMakeLists.txt
-index a6a813a..ebfb275 100644
+index 0e85564..21f6300 100644
 --- a/frontend/CMakeLists.txt
 +++ b/frontend/CMakeLists.txt
 @@ -32,7 +32,7 @@ set(FRONTEND_SHADER_INCLUDES
@@ -1572,21 +1800,224 @@ index a6a813a..ebfb275 100644
      string(REPLACE "=" ";" ENTRY "${ENTRY}")
      list(GET ENTRY 0 SH)
      list(GET ENTRY 1 COLOUR_SET)
+diff --git a/frontend/GpuBusHold.cpp b/frontend/GpuBusHold.cpp
+index 909012e..cf42f71 100644
+--- a/frontend/GpuBusHold.cpp
++++ b/frontend/GpuBusHold.cpp
+@@ -20,6 +20,8 @@
+ 
+ #include <errno.h>
+ #include <fcntl.h>
++#include <pthread.h>
++#include <sched.h>
+ #include <signal.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -27,6 +29,11 @@
+ #include <unistd.h>
+ 
+ #include <atomic>
++#include <chrono>
++#include <condition_variable>
++#include <mutex>
++#include <string>
++#include <thread>
+ 
+ #include "NanoProps.h"
+ 
+@@ -58,9 +65,147 @@ bool WriteNode(const char* text, size_t len)
+     return ok;
+ }
+ 
++// ---- the GPU's lowest clock (melonds-widescreen) ----
++// On the Retroid Pocket Duo Lite the "stock" performance mode lets the GPU stay at 600 MHz.
++// The widescreen picture then takes about 15.5 of a frame's 16.6 ms, and every so often play
++// falls to 50 fps for some seconds (Pokemon Platinum in Jubilife: 26 to 34 repeated frames in
++// 40 s; 3 with the floor at 745 MHz). So the floor is 745 MHz while the frames run. Only in
++// the stock mode: max is above it, and powersave sets its own. The mode's script writes its
++// floor again every 2 s for 20 s after a wake or a mode change, so a thread looks twice a
++// second. MELONDS_NANO_GPU_FLOOR=keep: left alone.
++constexpr const char* kFloorNode = "/sys/class/kgsl/kgsl-3d0/min_pwrlevel";
++constexpr const char* kFreqNode = "/sys/class/kgsl/kgsl-3d0/gpu_available_frequencies";
++constexpr long kFloorHz = 745000000;
++
++struct FloorState
++{
++    std::mutex Mu;
++    std::condition_variable Cv;
++    bool Run = false, Started = false, Absent = false;
++    int Level = -1;     // the power level of kFloorHz (0 is the fastest)
++};
++FloorState& Floor()
++{
++    static FloorState* f = new FloorState;  // (never freed: its thread outlives main())
++    return *f;
++}
++// what the signal handler reads: the level found, as written back
++char FloorFound[16] = {};
++size_t FloorFoundLen = 0;
++std::atomic<bool> FloorHeld {false};
++
++int ReadInt(const char* path)
++{
++    char buf[16] = {};
++    const int fd = open(path, O_RDONLY | O_CLOEXEC);
++    if (fd < 0)
++        return -1;
++    const ssize_t n = read(fd, buf, sizeof(buf) - 1);
++    close(fd);
++    return n > 0 ? atoi(buf) : -1;
++}
++
++bool WriteFloor(const char* text, size_t len)
++{
++    const int fd = open(kFloorNode, O_WRONLY | O_CLOEXEC);
++    if (fd < 0)
++        return false;
++    const bool ok = write(fd, text, len) == (ssize_t)len;
++    close(fd);
++    return ok;
++}
++
++// the level whose clock is kFloorHz; -1: another GPU, nothing to do
++int FindFloorLevel()
++{
++    const char* e = getenv("MELONDS_NANO_GPU_FLOOR");
++    if (e && !strcmp(e, "keep"))
++        return -1;
++    FILE* f = fopen(kFreqNode, "re");
++    if (!f)
++        return -1;
++    int level = -1;
++    long hz = 0;
++    for (int i = 0; fscanf(f, "%ld", &hz) == 1; i++)
++        if (hz == kFloorHz)
++            level = i;
++    fclose(f);
++    return level;
++}
++
++// (with Mu held)
++void RaiseFloor(FloorState& f)
++{
++    const int now = ReadInt(kFloorNode);
++    if (now <= f.Level || GetProp("persist.gammaos.performance_mode", "stock") != "stock")
++        return;
++    if (!FloorHeld.load())
++        FloorFoundLen = (size_t)snprintf(FloorFound, sizeof(FloorFound), "%d\n", now);
++    char text[16];
++    const size_t len = (size_t)snprintf(text, sizeof(text), "%d\n", f.Level);
++    if (!WriteFloor(text, len))
++    {
++        fprintf(stderr, "gpu floor: %s cannot be written: %s\n", kFloorNode, strerror(errno));
++        f.Absent = true;
++        return;
++    }
++    if (!FloorHeld.exchange(true))
++        fprintf(stderr, "gpu floor: 745 MHz while the game runs (min_pwrlevel %d -> %d)\n", now, f.Level);
++}
++
++void FloorThread()
++{
++    pthread_setname_np(pthread_self(), "mn-gpufloor");
++    sched_param sp {};
++    pthread_setschedparam(pthread_self(), SCHED_OTHER, &sp);    // (not the frame loop's real time)
++    FloorState& f = Floor();
++    std::unique_lock<std::mutex> lk(f.Mu);
++    for (;;)
++    {
++        f.Cv.wait(lk, [&] { return f.Run && !f.Absent; });
++        RaiseFloor(f);
++        f.Cv.wait_for(lk, std::chrono::milliseconds(500), [&] { return !f.Run; });
++    }
++}
++
++void AcquireFloor()
++{
++    FloorState& f = Floor();
++    std::lock_guard<std::mutex> lk(f.Mu);
++    if (f.Level < 0 && !f.Absent)
++    {
++        f.Level = FindFloorLevel();
++        f.Absent = f.Level < 0;
++    }
++    if (f.Absent)
++        return;
++    f.Run = true;
++    if (!f.Started)
++    {
++        f.Started = true;
++        std::thread(FloorThread).detach();
++    }
++    f.Cv.notify_all();
++}
++
++void ReleaseFloor()
++{
++    FloorState& f = Floor();
++    std::lock_guard<std::mutex> lk(f.Mu);
++    f.Run = false;
++    f.Cv.notify_all();
++    if (!FloorHeld.exchange(false))
++        return;
++    // (a mode picked meanwhile has written its own floor: that one stays)
++    if (ReadInt(kFloorNode) == f.Level && GetProp("persist.gammaos.performance_mode", "stock") == "stock")
++        WriteFloor(FloorFound, FloorFoundLen);
++}
++
+ void OnFatal(int sig, siginfo_t* info, void* ctx)
+ {
+     // (only open, write and close here: async signal safe)
++    if (FloorHeld.exchange(false))
++        WriteFloor(FloorFound, FloorFoundLen);
+     if (Held.exchange(false))
+         WriteNode(Found, FoundLen);
+     // the handler that was there runs as for any crash: put back, and the fault taken again
+@@ -77,6 +222,7 @@ void OnFatal(int sig, siginfo_t* info, void* ctx)
+ 
+ void Acquire()
+ {
++    AcquireFloor();
+     if (Held.load() || Absent)
+         return;
+     if (!Checked)
+@@ -130,6 +276,7 @@ void Acquire()
+ 
+ void Release()
+ {
++    ReleaseFloor();
+     if (!Held.exchange(false))
+         return;
+     if (!WriteNode(Found, FoundLen))
+diff --git a/frontend/GpuBusHold.h b/frontend/GpuBusHold.h
+index b11c70e..840e36a 100644
+--- a/frontend/GpuBusHold.h
++++ b/frontend/GpuBusHold.h
+@@ -35,6 +35,9 @@
+ // while the node is held, so the home restores it after a session that ended without it
+ // (a SIGKILL). A device without the node (a Mali GPU: the RG DS, the RG DS Plus) has
+ // nothing to do. MELONDS_NANO_BUS_SPLIT=keep: the node is left alone.
++//
++// (melonds-widescreen: the same hold keeps the GPU at 745 MHz or more in the stock
++// performance mode, see "the GPU's lowest clock" in GpuBusHold.cpp)
+ 
+ #ifndef MELONDS_NANO_GPU_BUS_HOLD_H
+ #define MELONDS_NANO_GPU_BUS_HOLD_H
 diff --git a/frontend/IngameMenu.cpp b/frontend/IngameMenu.cpp
-index bef2d70..0a361a1 100644
+index 594c11c..31447a9 100644
 --- a/frontend/IngameMenu.cpp
 +++ b/frontend/IngameMenu.cpp
-@@ -627,6 +627,8 @@ std::vector<IngameMenu::Row> IngameMenu::BuildRows(const PageRef& p)
+@@ -680,6 +680,8 @@ std::vector<IngameMenu::Row> IngameMenu::BuildRows(const PageRef& p)
          {
              choice("3D resolution", Settings::Key::Scale, {"1x", "2x", "3x", "4x", "5x", "6x", "7x", "8x"},
                     {"1", "2", "3", "4", "5", "6", "7", "8"}, false);
 +            toggle("Widescreen 3D (16:9)", Settings::Key::Widescreen3D, false);
 +            toggle("Fix 3D seams", Settings::Key::SeamFix3D, false);
              toggle("Swap screens", Settings::Key::SwapScreens, false);
-             // an in-between picture on the refresh between two DS frames (MotionSmooth.h):
-             // only where the panels refresh a whole number of times a DS frame
+             // no lines between the polygons of a game's ground above 1x (Settings.h Key::SeamJoin)
+             toggle("Close Polygon Seams", Settings::Key::SeamJoin, false);
 diff --git a/frontend/Input.cpp b/frontend/Input.cpp
-index 92f896f..b5d36aa 100644
+index f3e8a6c..3e67e4c 100644
 --- a/frontend/Input.cpp
 +++ b/frontend/Input.cpp
 @@ -67,8 +67,8 @@ enum : uint32_t
@@ -1601,10 +2032,10 @@ index 92f896f..b5d36aa 100644
  // a shortcut pressed this soon after its release is the same press bouncing (see Input.h)
  constexpr int64_t kBounceUs = 30000;
 diff --git a/frontend/Input.h b/frontend/Input.h
-index 8d01fc1..2309e60 100644
+index e3fa428..017207b 100644
 --- a/frontend/Input.h
 +++ b/frontend/Input.h
-@@ -288,7 +288,7 @@ private:
+@@ -287,7 +287,7 @@ private:
          const prop_info* Info = nullptr;
          uint32_t Serial = 0;
      };
@@ -1614,7 +2045,7 @@ index 8d01fc1..2309e60 100644
      std::deque<InputHook> Hooks;
  };
 diff --git a/frontend/Settings.cpp b/frontend/Settings.cpp
-index 46ee38f..94d44d6 100644
+index fcde108..347121d 100644
 --- a/frontend/Settings.cpp
 +++ b/frontend/Settings.cpp
 @@ -60,6 +60,8 @@ const std::vector<KeyInfo> kTable = []
@@ -1624,10 +2055,10 @@ index 46ee38f..94d44d6 100644
 +    {Key::Widescreen3D,        "0",        true,     false},
 +    {Key::SeamFix3D,           "1",        true,     false},
      {Key::SwapScreens,         "0",        true,     false},
+     {Key::SeamJoin,            "1",        true,     false},
      {Key::ScreenFit,           "0",        true,     false},
-     {Key::TopScale,            "100",      true,     false},
 diff --git a/frontend/Settings.h b/frontend/Settings.h
-index 79860cf..79faca8 100644
+index 5282a33..5d8248a 100644
 --- a/frontend/Settings.h
 +++ b/frontend/Settings.h
 @@ -78,6 +78,8 @@ namespace Key
@@ -1637,10 +2068,10 @@ index 79860cf..79faca8 100644
 +constexpr const char* Widescreen3D   = "widescreen_3d";    // 16:9 expanded 3D view on top screen (342x192 3D, 4:3 2D UI), 0 | 1 [0], live
 +constexpr const char* SeamFix3D      = "seam_fix_3d";      // grow opaque map polygons 1.5 render px: no black seams (Pokemon paths), 0 | 1 [1], live
  constexpr const char* SwapScreens    = "swap_screens";     // DS top screen on the other panel, 0 | 1 [0], live
- // Per-screen scale (drastic-nano's Per-Screen Scale, Top / Bottom Screen Scale rows): each DS
- // screen drawn at its own size inside its panel's aspect fit, centred: a percent of the fit
+ // above 1x, polygons joined where a corner of one lies on an edge of another, so no lines of
+ // background show between ground tiles (VKRenderer3D::FindSeamJoins()); costs a little CPU time
 diff --git a/frontend/VkPresent.cpp b/frontend/VkPresent.cpp
-index 5b1250b..3bc1a2c 100644
+index 3dd92f7..8cac414 100644
 --- a/frontend/VkPresent.cpp
 +++ b/frontend/VkPresent.cpp
 @@ -34,6 +34,7 @@
@@ -1953,7 +2384,7 @@ index 5b1250b..3bc1a2c 100644
  VkDescriptorSet VkPresent::GetFxSet(VKRenderer& vk, VkImageView view)
  {
      auto it = FxSets.find(view);
-@@ -1486,7 +1693,7 @@ float VkPresent::ScreenFraction(int panel) const
+@@ -1487,7 +1694,7 @@ float VkPresent::ScreenFraction(int panel) const
  
  bool VkPresent::DirectPossible(VKRenderer& vk) const
  {
@@ -1962,7 +2393,7 @@ index 5b1250b..3bc1a2c 100644
          return false;
      // (a panel's colour matrix in force: the copy pass applies it as it writes the panel's pixels)
      if (ColourOn) [[unlikely]]
-@@ -1610,6 +1817,19 @@ bool VkPresent::MakeColourPipelines()
+@@ -1611,6 +1818,19 @@ bool VkPresent::MakeColourPipelines()
              ok = ColourFxPipeline != VK_NULL_HANDLE;
          }
      }
@@ -1982,7 +2413,7 @@ index 5b1250b..3bc1a2c 100644
      if (!ok)
      {
          // (all or nothing: a copy with the matrix next to one without would flicker)
-@@ -1824,7 +2044,7 @@ void VkPresent::Present(VKRenderer& vk, int slotIndex, int frame, PresentDone do
+@@ -1825,7 +2045,7 @@ void VkPresent::Present(VKRenderer& vk, int slotIndex, int frame, PresentDone do
                  SubmitAndHandOver(vk, s, std::move(done));
                  return;
              }
@@ -1991,7 +2422,7 @@ index 5b1250b..3bc1a2c 100644
              RecordFxCopy(vk, s, Canvas, true, CanvasShown, frame, part ? s.FxDirty : nullptr);
              s.FxValid = true;
              s.FxScale = CanvasShown;
-@@ -1939,6 +2159,12 @@ void VkPresent::RecordPlainCopy(VKRenderer& vk, Slot& s, Image& out, int frame,
+@@ -1940,6 +2160,12 @@ void VkPresent::RecordPlainCopy(VKRenderer& vk, Slot& s, Image& out, int frame,
          if (!dup && !Sets.count(std::make_pair(out.View, samplers[i])))
              missing++;
      }
@@ -2004,7 +2435,7 @@ index 5b1250b..3bc1a2c 100644
      if (missing && Sets.size() + missing > kMaxSets)
      {
          sched.WaitIdle();
-@@ -1947,6 +2173,12 @@ void VkPresent::RecordPlainCopy(VKRenderer& vk, Slot& s, Image& out, int frame,
+@@ -1948,6 +2174,12 @@ void VkPresent::RecordPlainCopy(VKRenderer& vk, Slot& s, Image& out, int frame,
      }
      for (int i = 0; i < npanels && i < 2; i++)
          draws[i].Set = GetSet(out.View, samplers[i]);
@@ -2017,7 +2448,7 @@ index 5b1250b..3bc1a2c 100644
  
      sched.EndPass();
      // the overlay's boxes over the top screen as this pass draws it
-@@ -1960,6 +2192,12 @@ void VkPresent::RecordPlainCopy(VKRenderer& vk, Slot& s, Image& out, int frame,
+@@ -1961,6 +2193,12 @@ void VkPresent::RecordPlainCopy(VKRenderer& vk, Slot& s, Image& out, int frame,
      TakeBoxColour(quads.data(), nquads, colour, Drm->TopPanel());
      if (haveOutput)
          sched.UseSampled(out);
@@ -2030,7 +2461,7 @@ index 5b1250b..3bc1a2c 100644
      sched.FlushBarriers();
      // begins the command buffer and forgets the recorder state: the commands
      // below go to the same command buffer behind the recorder's back
-@@ -1989,6 +2227,64 @@ void VkPresent::RecordPlainCopy(VKRenderer& vk, Slot& s, Image& out, int frame,
+@@ -1990,6 +2228,64 @@ void VkPresent::RecordPlainCopy(VKRenderer& vk, Slot& s, Image& out, int frame,
          pp.Panel = i;
      }
  
@@ -2095,7 +2526,7 @@ index 5b1250b..3bc1a2c 100644
      // (written here, not through the scheduler: the renderer keeps nothing
      // it composed into this image before, see VKRenderer::SetDirectTarget())
      s.Target.Serial = sched.NextSerial();
-@@ -1997,11 +2293,11 @@ void VkPresent::RecordPlainCopy(VKRenderer& vk, Slot& s, Image& out, int frame,
+@@ -1998,11 +2294,11 @@ void VkPresent::RecordPlainCopy(VKRenderer& vk, Slot& s, Image& out, int frame,
      // emulation thread never waits for the worker to drain here
      sched.Record([push0 = push[0], push1 = push[1], npush, image = s.Image, view = s.View, w = Width, h = Height,
                    pipeline = Pipeline, layout = Layout, family = Ctx->QueueFamily, quads, nquads, colour,
@@ -2109,7 +2540,7 @@ index 5b1250b..3bc1a2c 100644
      });
  
  }
-@@ -2504,6 +2800,16 @@ void VkPresent::RecordFxCopy(VKRenderer& vk, Slot& s, Image& src, bool canvas, i
+@@ -2505,6 +2801,16 @@ void VkPresent::RecordFxCopy(VKRenderer& vk, Slot& s, Image& src, bool canvas, i
      const int npanels = std::min(Drm->NumPanels(), 2);
      // the set first (a full pool starts over once the GPU is done with it)
      const VkDescriptorSet set = GetFxSet(vk, src.View);
@@ -2126,7 +2557,7 @@ index 5b1250b..3bc1a2c 100644
  
      sched.EndPass();
      // the overlay's boxes over the top screen as the panel shows it
-@@ -2521,6 +2827,12 @@ void VkPresent::RecordFxCopy(VKRenderer& vk, Slot& s, Image& src, bool canvas, i
+@@ -2522,6 +2828,12 @@ void VkPresent::RecordFxCopy(VKRenderer& vk, Slot& s, Image& src, bool canvas, i
      TakeBoxColour(quads.data(), nquads, colour, Drm->TopPanel());
      sched.UseSampled(src);
      sched.UseSampled(FxTile);
@@ -2139,7 +2570,7 @@ index 5b1250b..3bc1a2c 100644
      sched.FlushBarriers();
      sched.Rec().Invalidate();
  
-@@ -2792,15 +3104,71 @@ void VkPresent::RecordFxCopy(VKRenderer& vk, Slot& s, Image& src, bool canvas, i
+@@ -2793,15 +3105,71 @@ void VkPresent::RecordFxCopy(VKRenderer& vk, Slot& s, Image& src, bool canvas, i
      s.Target.Serial = sched.NextSerial();
      // (MELONDS_VK_PROFILE lists it as "fx-copy")
      sched.ProfileCopy("fx-copy", false);
@@ -2213,7 +2644,7 @@ index 5b1250b..3bc1a2c 100644
      });
      sched.ProfileCopy("fx-copy", true);
  
-@@ -3556,15 +3924,26 @@ void VkPresent::Shutdown(Scheduler* sched)
+@@ -3557,15 +3925,26 @@ void VkPresent::Shutdown(Scheduler* sched)
      FxSets.clear();
      if (ColourPipeline) vkDestroyPipeline(dev, ColourPipeline, nullptr);
      if (ColourFxPipeline) vkDestroyPipeline(dev, ColourFxPipeline, nullptr);
@@ -2244,7 +2675,7 @@ index 5b1250b..3bc1a2c 100644
      if (FxFS) vkDestroyShaderModule(dev, FxFS, nullptr);
      if (FxLayout) vkDestroyPipelineLayout(dev, FxLayout, nullptr);
 diff --git a/frontend/VkPresent.h b/frontend/VkPresent.h
-index 08433c0..d170a1f 100644
+index c6ec75e..3e86809 100644
 --- a/frontend/VkPresent.h
 +++ b/frontend/VkPresent.h
 @@ -69,6 +69,8 @@ class VkPresent
@@ -2296,7 +2727,7 @@ index 08433c0..d170a1f 100644
  
      melonDS::Vulkan::Context* Ctx = nullptr;
      DrmScanout* Drm = nullptr;
-@@ -489,9 +497,30 @@ private:
+@@ -490,9 +498,30 @@ private:
      VkPipelineLayout Layout = VK_NULL_HANDLE;
      VkPipeline Pipeline = VK_NULL_HANDLE;
      VkShaderModule VS = VK_NULL_HANDLE, FS = VK_NULL_HANDLE;
@@ -2328,8 +2759,28 @@ index 08433c0..d170a1f 100644
      // false once a sync file export failed: Done is no longer signalled, the CPU waits instead
      std::atomic<bool> SyncFdOk {true};
  
+diff --git a/frontend/WirelessIdentity.cpp b/frontend/WirelessIdentity.cpp
+index bbdff98..1a95ec3 100644
+--- a/frontend/WirelessIdentity.cpp
++++ b/frontend/WirelessIdentity.cpp
+@@ -109,7 +109,14 @@ void KeepConsoleAddress(melonDS::NDS& nds)
+     memcpy(own, nds.GetFirmware().GetHeader().MacAddr.data(), kAddrLen);
+     memcpy(held, nds.Wifi.GetMAC(), kAddrLen);
+     static const u8 kZero[kAddrLen] = {};
+-    if (!memcmp(held, kZero, kAddrLen) || !memcmp(held, own, kAddrLen) || !memcmp(own, kZero, kAddrLen))
++    // (melonds-widescreen: all-FF is the chip's unset address, which a game that never powered its
++    // wireless leaves in the state (Pokemon Platinum before the first Wi-Fi/union room use). It is
++    // no console's address, and every 6 bytes of every FF run in main RAM and the save match it,
++    // so the search below compared hundreds of thousands of places with hundreds of thousands:
++    // the load never finished. Skipped like the all-zero address.)
++    static const u8 kUnset[kAddrLen] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
++    if (!memcmp(held, kZero, kAddrLen) || !memcmp(held, kUnset, kAddrLen) || !memcmp(held, own, kAddrLen) ||
++        !memcmp(own, kZero, kAddrLen))
+         return;
+ 
+     const u8* save = nds.NDSCartSlot.GetSaveMemory();
 diff --git a/frontend/main.cpp b/frontend/main.cpp
-index 0662bc5..63b7e78 100644
+index fef9147..7817710 100644
 --- a/frontend/main.cpp
 +++ b/frontend/main.cpp
 @@ -63,7 +63,7 @@
@@ -2341,7 +2792,7 @@ index 0662bc5..63b7e78 100644
  // at its own pitch (AudioOut::SetFastForward()), the emulator leaves room for
  // the threads that bring the keys in (FastForwardSched.h) and an amber
  // ">>" sits at the top left; the emulation is the same as at full speed.
-@@ -3318,6 +3318,14 @@ int main(int argc, char** argv)
+@@ -3586,6 +3586,14 @@ static int RunGame(int argc, char** argv)
          dlclose(vklib);
          return 5;
      }
@@ -2356,7 +2807,7 @@ index 0662bc5..63b7e78 100644
      RendererSettings rs {};
      rs.ScaleFactor = opt.Scale;
      rs.Threaded = false;
-@@ -5598,7 +5606,7 @@ int main(int argc, char** argv)
+@@ -5951,7 +5959,7 @@ static int RunGame(int argc, char** argv)
      // (VKRenderer::SetFrameShown(): the others compose no output and draw the
      // 3D scene only when a shown or capturing frame needs it, see there), so the
      // panels show the same frame on both screens as always while the emulation
@@ -2365,7 +2816,26 @@ index 0662bc5..63b7e78 100644
      // its own pitch (AudioOut::SetFastForward(); MELONDS_NANO_FF_SOUND=0: it fades
      // out and the samples are dropped, as before), the emulator makes room for
      // the threads that bring the keys in (FastForwardSched.h),
-@@ -6050,11 +6058,20 @@ int main(int argc, char** argv)
+@@ -6319,6 +6327,18 @@ static int RunGame(int argc, char** argv)
+         fprintf(stderr, "lid: the DS's lid %s (%s), frame %llu\n", shut ? "closes" : "opens",
+                 lidSwitch ? "the console's lid" : lidKey ? "the shortcut" : "nothing holds it shut", (unsigned long long)frame);
+     };
++    // (melonds-widescreen: the autosave resumed at launch was loaded before this point. A state
++    // saved while the console slept (the session stopped by a power off, or killed in sleep)
++    // holds a game in the DS's sleep: LCDs off (POWCNT1 bit 0 clear), the ARM7 waiting for the
++    // lid-open interrupt. The lid itself is not in the state, so the DS's lid already reads open
++    // and nothing ever raised that interrupt: both screens stayed black until the console's
++    // lid moved. Opened once here, which is what a DS does when its lid comes up.)
++    lidApply();
++    if (!(lidKey || lidSwitch) && !(nds->PowerControl9 & 1))
++    {
++        nds->SetLidClosed(false);
++        fprintf(stderr, "lid: the resumed state's game sleeps with its screens off: the DS's lid opened for it\n");
++    }
+     // Sleep and wake (PowerSleep.h): what the watcher saw, or flips that
+     // failed since the last look. 1 the session's own sleep, 2 the screen was
+     // turned off by the system, 3 dark panels with the screen on, 4 the power
+@@ -6418,11 +6438,20 @@ static int RunGame(int argc, char** argv)
          const int wantScale = std::clamp(MelonNano::Settings::GetInt(K::Scale, MelonNano::ScaleFit::kDefaultScale),
                                           MelonNano::ScaleFit::kMinScale, MelonNano::ScaleFit::kMaxScale);
          const bool wantSwap = MelonNano::Settings::GetBool(K::SwapScreens, false);
@@ -2387,7 +2857,7 @@ index 0662bc5..63b7e78 100644
              return;
          const int64_t t0 = NowUs();
          present.WaitQueued(*vk);
-@@ -6086,7 +6103,12 @@ int main(int argc, char** argv)
+@@ -6454,7 +6483,12 @@ static int RunGame(int argc, char** argv)
          const int newRender =
              scaleMoved ? panelScaleFor(newScale, MelonNano::ScaleFit::RendererBytes(oldRender, fitDynres, fitDeep)) : oldRender;
          const int newHeld = scaleMoved ? (newRender != newScale ? newScale : 0) : oldHeld;
@@ -2401,7 +2871,7 @@ index 0662bc5..63b7e78 100644
          {
              vk->SetSceneScale(newHeld);
              rs.ScaleFactor = newRender;
-@@ -6204,7 +6226,7 @@ int main(int argc, char** argv)
+@@ -6572,7 +6606,7 @@ static int RunGame(int argc, char** argv)
          // the setting stays as it is)
          const bool want = (smoothEnv && smoothEnv[0] ? smoothEnv[0] == '1'
                                                       : MelonNano::Settings::GetBool(MelonNano::Settings::Key::MotionSmooth, false)) &&
@@ -2410,7 +2880,7 @@ index 0662bc5..63b7e78 100644
          if (want != present.Smoothing())
          {
              present.WaitQueued(*vk);
-@@ -6470,7 +6492,7 @@ int main(int argc, char** argv)
+@@ -6872,7 +6906,7 @@ static int RunGame(int argc, char** argv)
          }
          // MELONDS_NANO_SHOT_SCANOUT=1 (tests): the scanout image on the panels now, read back
          // (what the pictures above cannot show: the panels' colour matrices, the menu, the boxes)
@@ -2419,7 +2889,7 @@ index 0662bc5..63b7e78 100644
          {
              if (!present.ShotScanout(*vk, p))
                  fprintf(stderr, "shot: the scanout image could not be read\n");
-@@ -6526,6 +6548,12 @@ int main(int argc, char** argv)
+@@ -6938,6 +6972,12 @@ static int RunGame(int argc, char** argv)
                  if (n >= 0 && n < MelonNano::kStateSlots && !h.Value.empty() && isdigit((unsigned char)h.Value[0]))
                      (h.Name[0] == 's' ? want.Save : want.Load) = n;
              }
@@ -2432,7 +2902,7 @@ index 0662bc5..63b7e78 100644
              else if (h.Name == "shot")
              {
                  want.Shot = true;
-@@ -7741,7 +7769,7 @@ int main(int argc, char** argv)
+@@ -8453,7 +8493,7 @@ static int RunGame(int argc, char** argv)
                  if (audioOn && ff.Sound)
                  {
                      const MelonNano::AudioOut::Stats as = audio.TakeStats();
@@ -2635,30 +3105,10 @@ index 0000000..15b8d71
 +    oColor = PanelOut(vec4(vec3(col) / 255.0, 1.0));
 +}
 diff --git a/patches/0003-video.patch b/patches/0003-video.patch
-index 957ee97..5aa938b 100644
+index dd4546b..1726a27 100644
 --- a/patches/0003-video.patch
 +++ b/patches/0003-video.patch
-@@ -1273,8 +1273,7 @@
-  
-  
- -void GPU3D::AddCycles(s32 num) noexcept
--+void GPU3D::GXTiming::NextVertexSlot() noexcept
-- {
-+-{
- -    CycleCount += num;
- -
- -    if (VertexPipeline > 0)
-@@ -1305,7 +1304,8 @@
- -}
- -
- -void GPU3D::NextVertexSlot() noexcept
---{
-++void GPU3D::GXTiming::NextVertexSlot() noexcept
-+ {
- -    s32 num = (9 - VertexSlotCounter) + 1;
- +    s32 num = (9 - SlotCounter) + 1;
-  
-@@ -1711,7 +1711,7 @@
+@@ -2029,7 +2029,7 @@
           }
   
           vtx->FinalPosition[0] = posX & 0x1FF;
@@ -2667,7 +3117,7 @@ index 957ee97..5aa938b 100644
           // to consider: only do this when using the GL renderer? apply the aforementioned quirk to this?
           if (w != 0)
           {
-@@ -1719,14 +1719,19 @@
+@@ -2037,14 +2037,19 @@
  -            posY = ((((s64)(-vtx->Position[1] + w) * Viewport[5]) << 4) / (((s64)w) << 1)) + (Viewport[3] << 4);
  +            // ((x + w) * width << 4) / 2w, all non-negative
  +            const u64 r = recipOfW[i];
@@ -2691,7 +3141,7 @@ index 957ee97..5aa938b 100644
       s32 ytop = 192, ybot = 0;
       s32 xtop = 256, xbot = 0;
       u32 wsize = 0;
-@@ -1734,7 +1739,7 @@
+@@ -2052,7 +2057,7 @@
   
       for (int i = 0; i < nverts; i++)
       {
@@ -2700,7 +3150,7 @@ index 957ee97..5aa938b 100644
           u32 w = (u32)vtx->Position[3];
           if (w == 0) poly->Degenerate = true;
   
-@@ -1750,7 +1755,7 @@
+@@ -2068,7 +2073,7 @@
       }
   
       poly->VTop = vtop; poly->VBottom = vbot;
@@ -2709,7 +3159,7 @@ index 957ee97..5aa938b 100644
   
       poly->SortKey = (ybot << 8) | ytop;
       if (poly->Translucent) poly->SortKey |= 0x10000;
-@@ -1762,7 +1767,7 @@
+@@ -2080,7 +2085,7 @@
   
       poly->WBuffer = (FlushAttributes & 0x2);
   
@@ -2718,7 +3168,7 @@ index 957ee97..5aa938b 100644
           s32 z;
           if (FlushAttributes & 0x2)
               z = wshifted;
-@@ -1779,7 +1784,7 @@
+@@ -2097,7 +2102,7 @@
           else
               z = 0x7FFE00;
   
@@ -2727,7 +3177,7 @@ index 957ee97..5aa938b 100644
           LastStripPolygon = NULL;
   }
   
-@@ -1855,10 +1860,16 @@
+@@ -2173,10 +2178,16 @@
       UpdateClipMatrix();
  +#if defined(__aarch64__)
  +    {
@@ -2745,7 +3195,7 @@ index 957ee97..5aa938b 100644
  +        vst1q_s32(vertextrans->Position, pos);
  +        TempVertexOutside[VertexNumInPoly] = ViewOutcode(pos);
  +    }
-@@ -1867,12 +1878,17 @@
+@@ -2185,12 +2196,17 @@
       vertextrans->Position[1] = (vertex[0]*ClipMatrix[1] + vertex[1]*ClipMatrix[5] + vertex[2]*ClipMatrix[9] + vertex[3]*ClipMatrix[13]) >> 12;
       vertextrans->Position[2] = (vertex[0]*ClipMatrix[2] + vertex[1]*ClipMatrix[6] + vertex[2]*ClipMatrix[10] + vertex[3]*ClipMatrix[14]) >> 12;
       vertextrans->Position[3] = (vertex[0]*ClipMatrix[3] + vertex[1]*ClipMatrix[7] + vertex[2]*ClipMatrix[11] + vertex[3]*ClipMatrix[15]) >> 12;
@@ -2764,7 +3214,7 @@ index 957ee97..5aa938b 100644
           if (VertexNumInPoly == 3)
           {
               VertexNumInPoly = 0;
-@@ -1881,7 +1897,7 @@
+@@ -2199,7 +2215,7 @@
               NumConsecutivePolygons++;
           }
           break;
@@ -2773,7 +3223,7 @@ index 957ee97..5aa938b 100644
           if (VertexNumInPoly == 4)
           {
               VertexNumInPoly = 0;
-@@ -1890,7 +1906,7 @@
+@@ -2208,7 +2224,7 @@
               NumConsecutivePolygons++;
           }
           break;
@@ -2782,7 +3232,7 @@ index 957ee97..5aa938b 100644
       case 2: // triangle strip
           if (NumConsecutivePolygons & 1)
           {
-@@ -1973,7 +1989,7 @@
+@@ -2291,7 +2307,7 @@
   {
       if ((TexParam >> 30) == 2)
       {
@@ -2791,7 +3241,7 @@ index 957ee97..5aa938b 100644
           TexCoords[1] = RawTexCoords[1] + (((s64)Normal[0]*TexMatrix[1] + (s64)Normal[1]*TexMatrix[5] + (s64)Normal[2]*TexMatrix[9]) >> 21);
       }
   
-@@ -1996,7 +2012,7 @@
+@@ -2314,7 +2330,7 @@
   
       s32 c = 0;
       u32 vtxbuff[3] =
@@ -2800,7 +3250,7 @@ index 957ee97..5aa938b 100644
           (u32)MatEmission[1] << 14,
           (u32)MatEmission[2] << 14
       };
-@@ -2010,7 +2026,7 @@
+@@ -2328,7 +2344,7 @@
   
           // (credit to azusa for working out most of the details of the diff. algorithm, and essentially the entire spec. algorithm)
           
@@ -2809,7 +3259,7 @@ index 957ee97..5aa938b 100644
       VertexColor[2] = (vtxbuff[2] >> 14 > 31) ? 31 : (vtxbuff[2] >> 14);
   
       if (c < 1) c = 1;
-@@ -2025,7 +2041,20 @@
+@@ -2343,7 +2359,20 @@
   {
       Vertex cube[8];
       Vertex face[10];
@@ -2831,7 +3281,7 @@ index 957ee97..5aa938b 100644
       }
   }
   
-@@ -2034,7 +2063,7 @@
+@@ -2352,7 +2381,7 @@
   {
       s64 vertex[4] = {(s64)CurVertex[0], (s64)CurVertex[1], (s64)CurVertex[2], 0x1000};
   
@@ -2840,25 +3290,77 @@ index 957ee97..5aa938b 100644
       AddCycles(5);
   }
   
-@@ -2043,7 +2072,7 @@
+@@ -2361,7 +2390,7 @@
   {
       // TODO: maybe it overwrites the normal registers, too
   
--@@ -1662,11 +2082,11 @@
-+@@ -1662,11 +2101,11 @@
+-@@ -1662,16 +2082,24 @@
++@@ -1662,16 +2101,24 @@
   
   
   
-@@ -2057,7 +2086,7 @@
-      }
-      else
-      {
--@@ -1681,658 +2101,878 @@
-+@@ -1681,658 +2120,878 @@
+@@ -2388,7 +2417,7 @@
+              // store it to the stall queue. stall the system.
+              // worst case is if a STMxx opcode causes this, which is why our stall queue
+              // has 64 entries. this is less complicated than trying to make STMxx stall-able.
+-@@ -1681,658 +2109,897 @@
++@@ -1681,658 +2128,897 @@
               return;
           }
   
-@@ -2927,9 +2956,7 @@
+@@ -2551,8 +2580,7 @@
+ -            VertexPipelineCmdDelayed4();
+ -            NumPushPopCommands--;
+ -            if (MatrixMode == 0)
+-+            if (busyCheck) [[unlikely]]
+-             {
++-            {
+ -                if (ProjMatrixStackPointer > 0) GXStat |= (1<<15);
+ -
+ -                memcpy(ProjMatrixStack, ProjMatrix, 16*4);
+@@ -2560,7 +2588,8 @@
+ -                ProjMatrixStackPointer &= 0x1;
+ -            }
+ -            else if (MatrixMode == 3)
+--            {
+++            if (busyCheck) [[unlikely]]
++             {
+ -                if (TexMatrixStackPointer > 0) GXStat |= (1<<15);
+ -
+ -                memcpy(TexMatrixStack, TexMatrix, 16*4);
+@@ -3164,7 +3193,10 @@
+ +        t.SlotCounter = 0;
+ +        t.SlotsFree = 1;
+ +        break;
+-+
++ 
++-        default:
++-            VertexPipelineCmdDelayed4();
++-            //printf("!! UNKNOWN GX COMMAND %02X %08X\n", entry.Command, entry.Param);
+ +    case 0x60: // viewport x1,y1,x2,y2
+ +        t.CmdDelayed8();
+ +        // note: viewport Y coordinates are upside-down
+@@ -3183,10 +3215,7 @@
+ +        VecTest(param);
+ +        t = LoadTiming();
+ +        break;
+- 
+--        default:
+--            VertexPipelineCmdDelayed4();
+--            //printf("!! UNKNOWN GX COMMAND %02X %08X\n", entry.Command, entry.Param);
+++
+ +    default:
+ +        __builtin_unreachable();
+ +    }
+@@ -3272,14 +3301,14 @@
+ +            AddCycles(18);
+ +        }
+ +        else if (MatrixMode == 3)
+-+        {
++         {
++-            // delay the first command entry as needed
++-            switch (entry.Command)
+ +            MatrixLoad4x3(TexMatrix, (s32*)ExecParams);
  +            AddCycles(7);
  +        }
  +        else
@@ -2869,90 +3371,79 @@ index 957ee97..5aa938b 100644
  +            MatrixLoad4x3(PosMatrix, (s32*)ExecParams);
  +            if (MatrixMode == 2)
  +                MatrixLoad4x3(VecMatrix, (s32*)ExecParams);
-@@ -2940,7 +2967,9 @@
- +
- +    case 0x18: // mult 4x4
- +        if (MatrixMode == 0)
--+        {
-+         {
-+-            // delay the first command entry as needed
-+-            switch (entry.Command)
- +            MatrixMult4x4(ProjMatrix, (s32*)ExecParams);
- +            ClipMatrixDirty = true;
- +            AddCycles(35 - 16);
-@@ -3354,7 +3383,9 @@
- +            TexCoords[1] = RawTexCoords[1];
+@@ -3741,9 +3770,7 @@
+ +        t.CmdDelayed8();
+ +        PolygonAttr = param;
+ +        break;
+- 
+--                default:
+--                    __builtin_unreachable();
+++
+ +    case 0x2A: // texture param
+ +        t.CmdDelayed8();
+ +        TexParam = param;
+@@ -3793,7 +3820,9 @@
+ +            }
  +        }
  +        break;
 -+
 + 
 +-                default:
 +-                    __builtin_unreachable();
- +    case 0x24: // 10-bit vertex
- +        t.SubmitCmd();
- +        CurVertex[0] = (param & 0x000003FF) << 6;
-@@ -3422,9 +3453,7 @@
- +        // its timing characteristics are different from those of other
- +        // no-op commands
- +        break;
-- 
---                default:
---                    __builtin_unreachable();
-++
- +    case 0x23: // full vertex, its two parameters without the generic path
- +        ExecParams[ExecParamCount] = param;
- +        ExecParamCount++;
-@@ -3493,7 +3522,7 @@
+ +    case 0x11: case 0x12: case 0x13: case 0x14: case 0x15:
+ +    case 0x30: case 0x31: case 0x32: case 0x33: case 0x50: case 0x60: case 0x72:
+ +        StoreTiming(t);
+@@ -3843,7 +3872,7 @@
   }
   
   s32 GPU3D::CyclesToRunFor() const noexcept
--@@ -2355,38 +2995,39 @@
-+@@ -2355,38 +3014,39 @@
+-@@ -2355,38 +3022,65 @@
++@@ -2355,38 +3041,65 @@
       GXStat &= ~(1<<27);
   }
   
-@@ -3556,7 +3585,7 @@
+@@ -3927,7 +3956,7 @@
   }
   
   
--@@ -2399,6 +3040,16 @@
-+@@ -2399,6 +3059,16 @@
+-@@ -2399,6 +3093,16 @@
++@@ -2399,6 +3112,16 @@
       case 2: irq = CmdFIFO.IsEmpty(); break;
       }
   
-@@ -3573,7 +3602,7 @@
+@@ -3944,7 +3973,7 @@
       if (irq) NDS.SetIRQ(0, IRQ_GXFIFO);
       else     NDS.ClearIRQ(0, IRQ_GXFIFO);
   }
--@@ -2406,7 +3057,7 @@
-+@@ -2406,7 +3076,7 @@
+-@@ -2406,7 +3110,7 @@
++@@ -2406,7 +3129,7 @@
   void GPU3D::CheckFIFODMA() noexcept
   {
       if (CmdFIFO.Level() < 128)
-@@ -3582,7 +3611,7 @@
+@@ -3953,7 +3982,7 @@
   }
   
   
--@@ -2422,6 +3073,52 @@
-+@@ -2422,6 +3092,52 @@
+-@@ -2422,6 +3126,52 @@
++@@ -2422,6 +3145,52 @@
       return a->SortKey < b->SortKey;
   }
   
-@@ -3635,7 +3664,7 @@
+@@ -4006,7 +4035,7 @@
   void GPU3D::VBlank() noexcept
   {
       if (GeometryEnabled)
--@@ -2435,20 +3132,26 @@
-+@@ -2435,20 +3151,26 @@
+-@@ -2435,20 +3185,26 @@
++@@ -2435,20 +3204,26 @@
                       // separate translucent polygons from opaque ones
   
                       u32 io = 0, it = NumOpaquePolygons;
-@@ -3666,20 +3695,27 @@
+@@ -4037,20 +4066,27 @@
                   }
   
                   RenderNumPolygons = NumPolygons;
--@@ -2508,42 +3211,203 @@
-+@@ -2507,43 +3229,211 @@
+-@@ -2508,47 +3264,219 @@
++@@ -2507,48 +3282,227 @@
 +     RenderXPos = (RenderXPos & ~mask) | (xpos & mask & 0x01FF);
   }
   
@@ -2979,31 +3470,91 @@ index 957ee97..5aa938b 100644
  +    u32 NumCommands, CurCommand, ParamCount, TotalParams;
  +
  +    template<typename Push>
-@@ -3893,7 +3929,7 @@
-  }
+@@ -4160,8 +4196,7 @@
+ +            if (TotalParams > 0) break;
+ +            if (CurCommand & 0xFF)
+ +                push(CurCommand & 0xFF, val);
+-         }
+--        if (ParamCount < TotalParams)
+++        }
+ +    }
+ +};
+ +
+@@ -4255,7 +4290,8 @@
+ +                NumTestCommands += tests;
+ +            }
+ +            continue;
+-+        }
++         }
++-        if (ParamCount < TotalParams)
+ +
+ +        dec.Word(vals[i++], [this](u32 command, u32 param) { CmdFIFOWrite(MakeCmdEntry(command, param)); });
+ +        if (stall) [[unlikely]]
+@@ -4280,7 +4316,7 @@
+      switch (addr)
+      {
+      case 0x04000600:
+-@@ -2588,6 +3516,10 @@
++@@ -2588,6 +3542,10 @@
   
+  u16 GPU3D::Read16(u32 addr) noexcept
+  {
+@@ -4291,7 +4327,7 @@
+      switch (addr)
+      {
+      case 0x04000060:
+-@@ -2632,6 +3564,10 @@
++@@ -2632,6 +3590,10 @@
   
--@@ -2820,8 +3684,25 @@
-+@@ -2820,8 +3710,25 @@
-      Log(LogLevel::Debug, "unknown GPU3D write16 %08X %04X\n", addr, val);
-  }
+  u32 GPU3D::Read32(u32 addr) noexcept
+  {
+@@ -4302,7 +4338,7 @@
+      switch (addr)
+      {
+      case 0x04000060:
+-@@ -2685,6 +3621,10 @@
++@@ -2685,6 +3647,10 @@
   
-@@ -3919,7 +3955,7 @@
+  void GPU3D::Write8(u32 addr, u8 val) noexcept
+  {
+@@ -4313,7 +4349,7 @@
       if (!RenderingEnabled && addr >= 0x04000320 && addr < 0x04000400) return;
       if (!GeometryEnabled  && addr >= 0x04000400 && addr < 0x04000700) return;
   
--@@ -2873,21 +3754,6 @@
-+@@ -2873,21 +3780,6 @@
+-@@ -2735,6 +3675,10 @@
++@@ -2735,6 +3701,10 @@
+  
+  void GPU3D::Write16(u32 addr, u16 val) noexcept
+  {
+@@ -4324,7 +4360,7 @@
+      if (!RenderingEnabled && addr >= 0x04000320 && addr < 0x04000400) return;
+      if (!GeometryEnabled  && addr >= 0x04000400 && addr < 0x04000700) return;
+  
+-@@ -2820,8 +3764,33 @@
++@@ -2820,8 +3790,33 @@
+      Log(LogLevel::Debug, "unknown GPU3D write16 %08X %04X\n", addr, val);
+  }
+  
+@@ -4358,7 +4394,7 @@
+      if (!RenderingEnabled && addr >= 0x04000320 && addr < 0x04000400) return;
+      if (!GeometryEnabled  && addr >= 0x04000400 && addr < 0x04000700) return;
+  
+-@@ -2873,21 +3842,6 @@
++@@ -2873,21 +3868,6 @@
           return;
       }
   
-@@ -4050,9 +4086,14 @@
-      void CheckFIFOIRQ() noexcept;
-      void CheckFIFODMA() noexcept;
+@@ -4468,7 +4504,7 @@
+  class GPU3D
+  {
+  public:
+-@@ -96,19 +168,47 @@
++@@ -96,19 +168,51 @@
   
--@@ -109,6 +190,12 @@
-+@@ -108,7 +189,17 @@
-+     void SetRenderXPos(u16 xpos, u16 mask) noexcept;
+      void SetEnabled(bool geometry, bool rendering) noexcept;
+  
+@@ -4507,6 +4543,10 @@
+      void SetRenderXPos(u16 xpos, u16 mask) noexcept;
       [[nodiscard]] u16 GetRenderXPos() const noexcept { return RenderXPos; }
   
 ++    // Width of the 3D view in native DS pixels (256 = stock 4:3, 342 = 16:9).
@@ -3013,43 +3564,39 @@ index 957ee97..5aa938b 100644
       void WriteToGXFIFO(u32 val) noexcept;
  +    // a 32-bit store to the GX FIFO port (0x04000400-0x0400043F) or a command port
  +    // (0x04000440-0x040005CB), what Write32 does for those addresses
-@@ -4063,7 +4104,7 @@
+@@ -4517,7 +4557,7 @@
   
       u8 Read8(u32 addr) noexcept;
       u16 Read16(u32 addr) noexcept;
--@@ -119,71 +206,176 @@
-+@@ -119,71 +210,176 @@
+-@@ -119,71 +219,178 @@
++@@ -119,71 +223,178 @@
   
   private:
   
-@@ -4280,7 +4321,7 @@
+@@ -4736,7 +4776,7 @@
   
       u32 ZeroDotWLimit = 0xFFFFFF;
   
--@@ -296,14 +488,18 @@
-+@@ -296,14 +492,18 @@
+-@@ -296,14 +503,18 @@
++@@ -296,14 +507,18 @@
       s16 VecTestResult[3] {};
   
       Vertex TempVertexBuffer[4] {};
-@@ -4301,7 +4342,7 @@
+@@ -4757,7 +4797,7 @@
   
       Vertex* CurVertexRAM = nullptr;
       Polygon* CurPolygonRAM = nullptr;
--@@ -312,6 +508,14 @@
-+@@ -312,10 +512,20 @@
+-@@ -312,10 +523,21 @@
++@@ -312,10 +527,23 @@
       u32 CurRAMBank = 0;
   
       std::array<Polygon*,2048> RenderPolygonRAM {};
-@@ -4316,6 +4357,12 @@
-      u32 RenderNumPolygons = 0;
-  
+@@ -4774,6 +4814,8 @@
       u32 FlushRequest = 0;
-+     u32 FlushAttributes = 0;
-++
+      u32 FlushAttributes = 0;
+ +
 ++    int ViewWidth = 256;
-+ };
-+ 
-+ class Renderer3D
- --- a/src/GPU3D_Texcache.cpp
- +++ b/src/GPU3D_Texcache.cpp
- @@ -233,6 +233,36 @@
+++
+ +    // see SetUntimed (not part of the state: the setting is applied again after a load)
+ +    bool Untimed = false;
+  };

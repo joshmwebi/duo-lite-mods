@@ -11,13 +11,15 @@ Items not listed under "Checked" are the model's reading of the diff: treat them
 
 ## Checked against the source
 
-- **Savestates and save files are untouched.** No hunk touches savestate or save code. `ViewWidth`
+- **Savestates and save files are untouched.** The state format and save code are unchanged.
+  Since the 1.5.1 merge, two frontend fixes run after a state load (the wireless-address skip and
+  the lid-open on resume), but neither changes what is written. `ViewWidth`
   and the wing state are not serialised; the frontend sets the view width at every launch, and the
   wing edge detection rebuilds itself over a few frames after a state load (cosmetic only).
 - **The seam fix is on by default:** `seam_fix_3d` defaults to `"1"`, `SeamFixPx = 1.0f`. So the
   patch changes Platinum's look even with widescreen off. Stock 1.5.1 adds its own
-  **Close Polygon Seams**, also on by default. On the 1.5.1 merge, decide whether ours stays, goes, or
-  defaults off; don't ship both on blindly.
+  **Close Polygon Seams**, also on by default. Decided on the 1.5.1 merge: both stay on, because they
+  fix different things and theirs only runs above 1x (see "What the 1.5.1 merge found").
 - **Runs with every feature off, but inert at 256 wide:**
   - `src/GPU3D.cpp` `ClipPolygon`: the `HiresPosition[0]` mask is widened from `0x1FFF` to `0x3FFF`.
   - `ComposeFused`: the linear-sampler test changed from `tex3d->Width != fw` to `tex3d->Height != fh`.
@@ -102,7 +104,85 @@ The patch adds widescreen 3D (a 342-pixel-wide 3D view with side "wings" on the 
 | frontend/Input.h + frontend/Input.cpp | Test-hook table widened to 10 with `seam` | Medium | Low |
 | frontend/CMakeLists.txt | `ScreenWingFS` added to the shader and colour-variant lists | Low | Low |
 
-## Expected conflicts when merging GammaOS 1.5.1
+## What the 1.5.1 merge found (2026-12-12)
+
+The patch now applies against stock 1.5.1. Measured on the Duo Lite. Most of the predictions below
+didn't happen:
+
+- **Only one text conflict:** `patches/0003-video.patch` (a patch of a patch; see UPDATING.md for
+  how to rebuild it). The `src/GPU3D.h` merge inside it was trivial: both sides added a member at the
+  end of `GPU3D`. Every other file, `GPU3D_Vulkan.*`, settings, menu and `main.cpp` included, merged
+  without conflicts.
+- **The two seam fixes are different and both stay on.** 1.5.1's Close Polygon Seams (`seam_join`,
+  `FindSeamJoins()`) is a T-junction fix: a polygon edge is extended through the corner of a
+  neighbour that sits on it. It runs only when the render scale is above 1x. Ours (`seam_fix_3d`,
+  `Shape_FanDup`) draws a grown copy behind each polygon at any scale. Josh plays at
+  `persist.gammaos.melonds_nano.scale=1`, where theirs never runs.
+- **Seam A/B test (2026-12-12), and the result: ours does the work, keep both on.** Same Platinum
+  state (Route 201 by Twinleaf), 6 shots each (start, then walking left and right), at 1x, 2x and
+  3x, each fix alone, both, and neither. Metric: pure-black pixels on the full 1920x1080 scanout
+  (the 256-wide `_top.ppm` composite leaves out the wings, so it can't show these). Sprite outlines
+  give a floor of about 3,850 per shot; anything above that is seam dashes.
+
+  | Scale | Neither | Theirs only | Ours only | Both |
+  |---|---|---|---|---|
+  | 1x | 29,875 | (doesn't run) | 24,086 | (= ours) |
+  | 2x | 26,541 | 26,071 | 23,647 | 23,613 |
+  | 3x | 26,636 | 26,269 | 23,731 | 23,686 |
+
+  In this scene ours removes every dash at every scale (not everywhere: see Jubilife below), and
+  "both" matches it to within noise. Theirs removes only
+  about 15% of the excess at 2x and 11% at 3x, and leaves dashes **in the 4:3 centre too**, not
+  only the wings: these are gaps between neighbouring map tile meshes, not T-junctions. Every run
+  held 60.0 fps, emu 37–41%, gpu within 3 points of the no-fix run. Running both together showed
+  no artefacts.
+- **Jubilife City road dashes, fixed (2026-12-12).** Josh saw black dashes flash in the road while
+  walking up and down at 2x, with both fixes on. A polygon dump at the dash showed a T-junction
+  between three road tiles: one tile's corner misses its neighbour's edge by about 1/30 of a DS
+  pixel. Both road textures are clamped (TexParam bits 16-17 clear), and `useCov` only grew
+  repeating ones. `useCov` now also takes a clamped texture whose texels are all opaque
+  (`covSolid`: `texalpha == AlphaFull`). Textures with holes stay out, because those are sprites
+  and growing them would thicken their outlines.
+  - Same standing frames, old rule against new, stock's fix on: 2x 12 dashes to 0 (36 frames), 1x
+    11 to 0 (24), 3x 6 to 0 (24). The installed build was also clean over 80 walking frames at
+    60 fps. Of two Platinum battle states, one was pixel-identical and the other differed only
+    around the blinking battle cursor. Other games weren't checked.
+- **GPU floor while a game runs (2026-12-12).** In normal play Platinum sometimes fell to about
+  50 fps for a few seconds in Jubilife. GammaOS's Stock mode let the GPU sit at 600 MHz, where a
+  widescreen frame takes about 15.5 of its 16.6 ms. `frontend/GpuBusHold.cpp` now also holds
+  `min_pwrlevel` at the 745 MHz level while frames run. It acts only in Stock mode and only on a GPU
+  with a 745 MHz step. The old level goes back on the menu, sleep, exit and a crash; after a SIGKILL
+  it goes back at the next wake or mode change. `MELONDS_NANO_GPU_FLOOR=keep` turns it off.
+  - Same build, alternating 40 s walks at 2x: repeated frames 1, 34, 9 without and 8, 4, 5 with;
+    worst second 59.3, 48.9, 55.1 fps without and 59.0, 59.1, 58.7 with. The dips come and go, so
+    compare several runs. Render scale barely matters (1x 15.2 ms, 2x 15.6 ms).
+  - Fast forward: 200 % is held exactly, with about 60 new frames a second. 250 % and 300 % both
+    averaged 230 % in Stock. Even in Max, 300 % averaged 283 %. Battery cost wasn't measured.
+- **Second-opinion review (Astra, gpt-6.3-astra, read-only):** found no vertex-layout or
+  spare-budget clash between the two fixes (`Shape_FanDup` writes `2n` vertices and
+  `BuildSeamJoins` starts after them). Two notes, neither acted on:
+  - Stock's sliver code rejects polygons past x=256 and uses a 256-wide search grid, so in
+    widescreen it can miss wing repairs. Not worth fixing, because ours already covers the wings.
+  - Our copy has zero outline weights, so in the per-pixel Outline shader variant
+    (`kOutlinePoly` polygons: cut-out textures in edge-marked frames) its surviving pixels carry
+    the edge flag. That matches what the non-Outline variant does for every opaque pixel, and a
+    seam pixel lies on a polygon edge anyway, so it was left as is. If an edge-marked game ever
+    shows outline-coloured dots along seams, add `!(rp->RenderKey & kOutlinePoly)` to `useCov`.
+- **New 1.5.1 bug, fixed in the patch:** `WirelessIdentity::KeepConsoleAddress()` (new in 1.5.1,
+  runs after every state load) hung forever on Pokemon Platinum states. A game that never powered
+  its wireless stores the chip address as `FF:FF:FF:FF:FF:FF`. The search compares every RAM
+  occurrence with every save occurrence, and inside the long FF runs of RAM and the save every byte
+  offset matches. Stock 1.5.1 hangs too. It was found by symbolizing a `debuggerd -b` dump.
+  `frontend/WirelessIdentity.cpp` now skips an all-FF address, as it already skipped all-zero.
+- **Old bug, fixed in the patch:** a state saved while the console slept resumed to two black
+  screens. The game sits in DS sleep (LCDs off, waiting for the lid-open interrupt), and the lid
+  isn't part of a melonDS state. `frontend/main.cpp` raises the lid-open once after the launch
+  resume when POWCNT1 bit 0 is clear.
+- **Bundle gap:** the 1.5.1 sources don't ship `common/src/NanoSliderHud.h` for melonds-nano, so
+  the patch adds it, an unchanged copy of the one in `drastic-nano/common`.
+- **Size:** our build is 7.70 MB against stock 1.5.1's 7.31 MB (1.5.0: 7.19 against 6.69 MB).
+
+## Predicted conflicts (written before the 1.5.1 merge, kept for comparison)
 - **frontend/main.cpp — startup seam-fix wiring and `applyDisplay`** (High): 1.5.1 adds "Display > Close Polygon Seams (on by default, per game)", which removes the same background lines between ground tiles; two seam fixes may overlap or fight, and 1.5.1's per-game display settings (Close Polygon Seams, Accuracy) plus volume/dimming changes all live in the same settings-apply path.
 - **frontend/Settings.h + frontend/Settings.cpp — `Settings::Key` Display block and `kTable`** (High): 1.5.1's own per-game seam setting will land in the same key block and the same table.
 - **frontend/IngameMenu.cpp — `BuildRows` `PageDisplay`** (High): 1.5.1's "Display > Close Polygon Seams" row is added to the same block, and its "System > Accuracy" row touches nearby pages — a likely both-added conflict.
