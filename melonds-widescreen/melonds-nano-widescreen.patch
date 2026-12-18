@@ -2004,7 +2004,7 @@ index b11c70e..840e36a 100644
  #ifndef MELONDS_NANO_GPU_BUS_HOLD_H
  #define MELONDS_NANO_GPU_BUS_HOLD_H
 diff --git a/frontend/IngameMenu.cpp b/frontend/IngameMenu.cpp
-index 594c11c..31447a9 100644
+index 594c11c..c930eda 100644
 --- a/frontend/IngameMenu.cpp
 +++ b/frontend/IngameMenu.cpp
 @@ -680,6 +680,8 @@ std::vector<IngameMenu::Row> IngameMenu::BuildRows(const PageRef& p)
@@ -2016,6 +2016,32 @@ index 594c11c..31447a9 100644
              toggle("Swap screens", Settings::Key::SwapScreens, false);
              // no lines between the polygons of a game's ground above 1x (Settings.h Key::SeamJoin)
              toggle("Close Polygon Seams", Settings::Key::SeamJoin, false);
+@@ -899,6 +901,25 @@ std::vector<IngameMenu::Row> IngameMenu::BuildRows(const PageRef& p)
+                 f.Change = [fi](int dir) { SetProp("persist.gammaos.fan_mode", kFan[((fi + dir) % 4 + 4) % 4]); };
+                 rows.push_back(std::move(f));
+             }
++            // The Duo Lite's charge limit (duo-lite-mods, charging-light/): its helper puts the
++            // choice to the charger within seconds. No helper running, no row.
++            if (GetProp("init.svc.duo_led", "") == "running")
++            {
++                static const char* const kLimit[3] = {"80", "once", "off"};
++                static const char* const kLimitShown[3] = {"80%", "Full Once", "Off"};
++                Row c;
++                c.Kind = RowKind::Value;
++                c.Label = "Charge Limit";
++                const std::string cur = GetProp("persist.gammaos.duo.charge_limit", "80");
++                int ci = 0;
++                for (int i = 0; i < 3; i++)
++                    if (cur == kLimit[i])
++                        ci = i;
++                c.Choices = {kLimitShown[0], kLimitShown[1], kLimitShown[2]};
++                c.Index = ci;
++                c.Change = [ci](int dir) { SetProp("persist.gammaos.duo.charge_limit", kLimit[((ci + dir) % 3 + 3) % 3]); };
++                rows.push_back(std::move(c));
++            }
+             break;
+         }
+         case PageSystem:
 diff --git a/frontend/Input.cpp b/frontend/Input.cpp
 index f3e8a6c..3e67e4c 100644
 --- a/frontend/Input.cpp

@@ -182,6 +182,13 @@ didn't happen:
   the patch adds it, an unchanged copy of the one in `drastic-nano/common`.
 - **Size:** our build is 7.70 MB against stock 1.5.1's 7.31 MB (1.5.0: 7.19 against 6.69 MB).
 
+## Charge Limit row (2026-12-12)
+
+`frontend/IngameMenu.cpp`, `PagePerformance`: one row after Fan that reads and writes
+`persist.gammaos.duo.charge_limit`. It shows only while the `duo_led` service is running, so
+without the [charging helper](../charging-light/README.md) the menu is unchanged. It is
+unrelated to widescreen and safe to drop in a merge.
+
 ## Predicted conflicts (written before the 1.5.1 merge, kept for comparison)
 - **frontend/main.cpp — startup seam-fix wiring and `applyDisplay`** (High): 1.5.1 adds "Display > Close Polygon Seams (on by default, per game)", which removes the same background lines between ground tiles; two seam fixes may overlap or fight, and 1.5.1's per-game display settings (Close Polygon Seams, Accuracy) plus volume/dimming changes all live in the same settings-apply path.
 - **frontend/Settings.h + frontend/Settings.cpp — `Settings::Key` Display block and `kTable`** (High): 1.5.1's own per-game seam setting will land in the same key block and the same table.
